@@ -67,8 +67,40 @@ private final class ProxyConnection: NSObject {
     private var pending = Data()
     private var finished = false
     private var timeoutItem: DispatchWorkItem?
+    private var bodyLimit: Int? = nil
+    private var bytesForwarded = 0
+    private var rangeStart: Int? = nil
+    private var rangeEnd: Int? = nil
     private let queue = DispatchQueue(label: "com.personal.diplus.proxy.conn")
     private var onFinish: ((ProxyConnection) -> Void)?
+
+    /// 迪加 videoStream 的 Content-Range 有缺陷：带结尾的 Range（如 bytes=0-1）会被
+    /// 上游把 total 镜像成 end+1（bytes 0-1/2），WebKit 视频播放器因此报
+    /// MEDIA_ERR_SRC_NOT_SUPPORTED（错误码 4）。而开放式 Range（bytes=S-）会返回真实 total。
+    /// 因此：只解析单段 "bytes=S-E" / "bytes=S-"，多段或其它形式原样透传。
+    private static func parseSingleRange(_ value: String) -> (Int, Int?)? {
+        let text = value.trimmingCharacters(in: .whitespaces).lowercased()
+        guard text.hasPrefix("bytes=") else { return nil }
+        let spec = text.dropFirst("bytes=".count)
+        guard !spec.contains(",") else { return nil }
+        let parts = spec.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+        guard parts.count == 2, let start = Int(parts[0]), start >= 0 else { return nil }
+        let endText = String(parts[1])
+        guard endText.isEmpty || endText.allSatisfy({ $0.isNumber }) else { return nil }
+        return (start, endText.isEmpty ? nil : Int(endText))
+    }
+
+    /// 从响应头行里解析 Content-Range 的 total（仅接受明确的数字，"*" 视为未知）。
+    private static func contentRangeTotal(in lines: [String]) -> Int? {
+        for line in lines {
+            let lower = line.lowercased()
+            guard lower.hasPrefix("content-range:") else { continue }
+            guard let slash = lower.lastIndex(of: "/") else { continue }
+            let value = lower[lower.index(after: slash)...].trimmingCharacters(in: .whitespaces)
+            return Int(value)
+        }
+        return nil
+    }
 
     init(clientFD: Int32, onFinish: @escaping (ProxyConnection) -> Void) {
         self.clientFD = clientFD
@@ -134,10 +166,20 @@ private final class ProxyConnection: NSObject {
             }
         }
 
-        let skip = ["host", "connection", "content-length", "accept-encoding", "origin", "proxy-connection", "keep-alive"]
+        // Range 修复：客户端带结尾的 Range 会被上游镜像 total，改发开放式 Range 拿真实 total，
+        // 响应头在 handleDownstream 里重写，body 按客户端请求的结尾截断。
+        if let rangeValue = reqHeaders["range"], let parsed = ProxyConnection.parseSingleRange(rangeValue) {
+            rangeStart = parsed.0
+            rangeEnd = parsed.1
+        }
+
+        let skip = ["host", "connection", "content-length", "accept-encoding", "origin", "proxy-connection", "keep-alive", "range"]
         var requestText = "\(method) \(targetPath) HTTP/1.1\r\nHost: \(host):\(port)\r\n"
         for (k, v) in reqHeaders where !skip.contains(k) {
             requestText += "\(k): \(v)\r\n"
+        }
+        if let start = rangeStart {
+            requestText += "Range: bytes=\(start)-\r\n"
         }
         requestText += "Connection: close\r\n\r\n"
         let requestData = (requestText.data(using: .utf8) ?? Data()) + body
@@ -168,7 +210,7 @@ private final class ProxyConnection: NSObject {
 
     private func receiveLoop(_ conn: NWConnection) {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
-            guard let self = self else { return }
+            guard let self = self, !self.finished else { return }
             if let data = data, !data.isEmpty {
                 self.handleDownstream(data)
             }
@@ -188,23 +230,79 @@ private final class ProxyConnection: NSObject {
         if !wroteHeader {
             pending.append(data)
             guard let range = pending.range(of: Data("\r\n\r\n".utf8)) else { return }
-            var text = String(data: Data(pending.prefix(range.lowerBound)), encoding: .utf8) ?? ""
-            // 移除上游 Connection 头，改为 close，并补 CORS 头；其余头与分块编码原样透传
-            let kept = text.split(separator: "\r\n").filter {
+            var lines = (String(data: Data(pending.prefix(range.lowerBound)), encoding: .utf8) ?? "")
+                .split(separator: "\r\n", omittingEmptySubsequences: false)
+                .map { String($0) }
+            // 移除上游 Connection / CORS 头（CORS 头统一在末尾重写），其余头原样保留
+            lines = lines.filter {
                 !$0.lowercased().hasPrefix("connection:") &&
                 !$0.lowercased().hasPrefix("access-control-allow-origin:") &&
                 !$0.lowercased().hasPrefix("access-control-allow-headers:")
             }
-            text = kept.joined(separator: "\r\n") +
+
+            // 上游 206 + 我们改发过开放式 Range 时，用上游返回的真实 total 重写 Content-Range，
+            // 并按客户端请求的结尾截断 body。解析失败或非 206 时原样透传，不做截断。
+            bodyLimit = nil
+            bytesForwarded = 0
+            if let start = rangeStart {
+                let statusCode = Int(lines.first?.split(separator: " ").dropFirst().first.map(String.init) ?? "") ?? 0
+                if statusCode == 206, let total = ProxyConnection.contentRangeTotal(in: lines), total > start {
+                    let end = rangeEnd.map { min($0, total - 1) } ?? (total - 1)
+                    lines = lines.filter { !$0.lowercased().hasPrefix("content-range:") }
+                    lines.append("Content-Range: bytes \(start)-\(end)/\(total)")
+                    let hasChunked = lines.contains { $0.lowercased().hasPrefix("transfer-encoding:") && $0.lowercased().contains("chunked") }
+                    let upstreamLength = lines.compactMap { line -> Int? in
+                        guard line.lowercased().hasPrefix("content-length:") else { return nil }
+                        return Int(line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces))
+                    }.first
+                    if let requestedEnd = rangeEnd {
+                        let limit = max(0, min(requestedEnd, total - 1) - start + 1)
+                        // 仅在 body 有明确长度（非 chunked）时才截断，避免破坏分块编码
+                        if !hasChunked {
+                            bodyLimit = limit
+                            lines = lines.filter { !$0.lowercased().hasPrefix("content-length:") }
+                            lines.append("Content-Length: \(limit)")
+                        }
+                    } else if let upstreamLength = upstreamLength, !hasChunked {
+                        // 开放式请求：上游 Content-Length 即剩余全长，确保与 total 一致
+                        let expected = total - start
+                        if upstreamLength != expected {
+                            lines = lines.filter { !$0.lowercased().hasPrefix("content-length:") }
+                            lines.append("Content-Length: \(expected)")
+                        }
+                    }
+                }
+            }
+
+            let text = lines.joined(separator: "\r\n") +
                 "\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nConnection: close\r\n\r\n"
             let rest = Data(pending.suffix(from: range.upperBound))
             pending = Data()
             wroteHeader = true
             timeoutItem?.cancel()
             ProxyIO.writeAll(clientFD, text.data(using: .utf8) ?? Data())
-            if !rest.isEmpty { ProxyIO.writeAll(clientFD, rest) }
+            if !rest.isEmpty { writeBody(rest) }
         } else {
+            writeBody(data)
+        }
+    }
+
+    /// 透传 body，达到 bodyLimit 后主动关闭连接（响应已声明 Connection: close）。
+    private func writeBody(_ data: Data) {
+        guard let limit = bodyLimit else {
             ProxyIO.writeAll(clientFD, data)
+            return
+        }
+        let remaining = limit - bytesForwarded
+        if remaining <= 0 {
+            finish()
+            return
+        }
+        let slice = data.prefix(remaining)
+        ProxyIO.writeAll(clientFD, Data(slice))
+        bytesForwarded += slice.count
+        if bytesForwarded >= limit {
+            finish()
         }
     }
 

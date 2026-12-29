@@ -20,6 +20,7 @@ import hashlib
 import http.client
 import json
 import os
+import re
 import ssl
 import sys
 import threading
@@ -134,6 +135,21 @@ class ProxyHandler(BaseHTTPRequestHandler):
             if k.lower() not in HOP_HEADERS and k.lower() != 'origin'
         }
 
+        # Range 修复（与 iOS FrpCertTrust.swift 的 ProxyConnection 行为一致）：
+        # 迪加 videoStream 会把带结尾的 Range 的 total 镜像成 end+1（bytes 0-1/2），
+        # WebKit 视频播放器因此报 MEDIA_ERR_SRC_NOT_SUPPORTED（错误码 4）。
+        # 开放式 Range（bytes=S-）会返回真实 total，故改发开放式请求，
+        # 再在响应里用真实 total 重写 Content-Range 并按客户端请求的结尾截断 body。
+        range_fix = None
+        range_hdr = self.headers.get('Range')
+        if range_hdr:
+            m = re.match(r'^\s*bytes\s*=\s*(\d+)-(\d*)\s*$', range_hdr)
+            if m:
+                start = int(m.group(1))
+                end = int(m.group(2)) if m.group(2) else None
+                range_fix = (start, end)
+                req_headers['Range'] = 'bytes=%d-' % start
+
         # 关闭系统 CA 校验，改由严格的证书指纹白名单决定信任（与 iOS 原生实现一致）
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         ctx.check_hostname = False
@@ -150,20 +166,53 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 self._error(502, 'TLS pin rejected: ' + detail)
                 return
 
+            # 用上游返回的真实 total 重写 Content-Range，并按客户端请求的结尾截断 body
+            new_cr = None
+            body_limit = None
+            if range_fix and resp.status == 206:
+                cr = resp.getheader('Content-Range') or ''
+                m = re.match(r'^bytes\s+\d+-\d+/(\d+)\s*$', cr)
+                if m:
+                    total = int(m.group(1))
+                    start, end = range_fix
+                    if total > start:
+                        real_end = min(end, total - 1) if end is not None else total - 1
+                        new_cr = 'bytes %d-%d/%d' % (start, real_end, total)
+                        if end is not None:
+                            body_limit = max(0, real_end - start + 1)
+
             self.send_response(resp.status)
             for key, val in resp.getheaders():
-                if key.lower() not in HOP_HEADERS:
-                    self.send_header(key, val)
+                lk = key.lower()
+                if lk in HOP_HEADERS:
+                    continue
+                if lk == 'content-range' and new_cr:
+                    continue
+                if lk == 'content-length' and body_limit is not None:
+                    continue
+                self.send_header(key, val)
+            if new_cr:
+                self.send_header('Content-Range', new_cr)
+            if body_limit is not None:
+                self.send_header('Content-Length', str(body_limit))
             self.send_header('Access-Control-Allow-Origin', '*')
             self.send_header('Access-Control-Allow-Headers', '*')
             self.send_header('Connection', 'close')
             self.end_headers()
 
+            sent = 0
             while True:
-                chunk = resp.read(65536)
+                if body_limit is not None:
+                    want = min(65536, body_limit - sent)
+                    if want <= 0:
+                        break
+                    chunk = resp.read(want)
+                else:
+                    chunk = resp.read(65536)
                 if not chunk:
                     break
                 self.wfile.write(chunk)
+                sent += len(chunk)
         except Exception as exc:
             try:
                 self._error(502, 'Proxy error: ' + str(exc))
@@ -279,11 +328,27 @@ def run_check():
         log('[PASS] /api/videoFiles(%s) -> %d 条' % (day, len(files)))
 
         key = urllib.parse.quote(files[0]['key'], safe='')
-        st, _, body = proxy_request('/api/videoStream?key=' + key + '&quality=origin&auth=' + auth,
-                                    headers={'Range': 'bytes=0-1023'})
-        assert st in (200, 206) and len(body) > 0, (st, len(body))
-        log('[PASS] /api/videoStream(Range) -> HTTP %d, %d bytes, Content-Type=%s'
-            % (st, len(body), 'application/octet-stream'))
+        st, hdr, body = proxy_request('/api/videoStream?key=' + key + '&quality=origin&auth=' + auth,
+                                      headers={'Range': 'bytes=0-1023'})
+        assert st == 206 and len(body) == 1024, (st, len(body))
+        log('[PASS] /api/videoStream(Range 0-1023) -> HTTP %d, %d bytes, Content-Type=%s'
+            % (st, len(body), hdr.get('Content-Type')))
+
+        st, hdr, body = proxy_request('/api/videoStream?key=' + key + '&quality=origin&auth=' + auth,
+                                      headers={'Range': 'bytes=0-1'})
+        cr = hdr.get('Content-Range', '')
+        m = re.match(r'^bytes 0-1/(\d+)$', cr)
+        assert st == 206 and m and len(body) == 2, (st, cr, len(body))
+        assert int(m.group(1)) > 100000, 'Content-Range total 疑似仍被镜像: ' + cr
+        log('[PASS] Content-Range 修正 -> %s（真实大小），body %d 字节' % (cr, len(body)))
+
+        st, hdr, body = proxy_request('/api/videoStream?key=' + key + '&quality=origin&auth=' + auth,
+                                      headers={'Range': 'bytes=100-199'})
+        cr = hdr.get('Content-Range', '')
+        m = re.match(r'^bytes 100-199/(\d+)$', cr)
+        assert st == 206 and m and len(body) == 100, (st, cr, len(body))
+        assert int(m.group(1)) > 100000, 'Content-Range total 疑似仍被镜像: ' + cr
+        log('[PASS] 非零起点 Range -> %s，body %d 字节' % (cr, len(body)))
 
         st, _, body = proxy_request('/api/getExpiry?auth=' + auth, dst='https://example.com:443')
         assert st == 502 and b'host not allowed' in body, (st, body[:200])
