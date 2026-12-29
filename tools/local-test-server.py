@@ -140,7 +140,10 @@ class ProxyHandler(BaseHTTPRequestHandler):
         # WebKit 视频播放器因此报 MEDIA_ERR_SRC_NOT_SUPPORTED（错误码 4）。
         # 开放式 Range（bytes=S-）会返回真实 total，故改发开放式请求，
         # 再在响应里用真实 total 重写 Content-Range 并按客户端请求的结尾截断 body。
+        # 客户端未带 Range 的 GET 也归一化：同样改发 bytes=0-，给客户端回 200+Content-Length
+        # 并声明 Accept-Ranges: bytes，让 WebKit 识别 Range 支持、边下边播（moov 在文件尾）。
         range_fix = None
+        force200 = False
         range_hdr = self.headers.get('Range')
         if range_hdr:
             m = re.match(r'^\s*bytes\s*=\s*(\d+)-(\d*)\s*$', range_hdr)
@@ -149,6 +152,10 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 end = int(m.group(2)) if m.group(2) else None
                 range_fix = (start, end)
                 req_headers['Range'] = 'bytes=%d-' % start
+        elif self.command == 'GET':
+            range_fix = (0, None)
+            force200 = True
+            req_headers['Range'] = 'bytes=0-'
 
         # 关闭系统 CA 校验，改由严格的证书指纹白名单决定信任（与 iOS 原生实现一致）
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -166,9 +173,13 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 self._error(502, 'TLS pin rejected: ' + detail)
                 return
 
-            # 用上游返回的真实 total 重写 Content-Range，并按客户端请求的结尾截断 body
+            # 用上游返回的真实 total 重写响应：带 Range 回 206+修正的 Content-Range+Accept-Ranges；
+            # 无 Range（force200）回 200+Content-Length+Accept-Ranges，让播放器边下边播
             new_cr = None
             body_limit = None
+            accept_ranges = False
+            out_status = resp.status
+            out_length = None
             if range_fix and resp.status == 206:
                 cr = resp.getheader('Content-Range') or ''
                 m = re.match(r'^bytes\s+\d+-\d+/(\d+)\s*$', cr)
@@ -176,25 +187,36 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     total = int(m.group(1))
                     start, end = range_fix
                     if total > start:
-                        real_end = min(end, total - 1) if end is not None else total - 1
-                        new_cr = 'bytes %d-%d/%d' % (start, real_end, total)
-                        if end is not None:
-                            body_limit = max(0, real_end - start + 1)
+                        if force200:
+                            out_status = 200
+                            accept_ranges = True
+                            out_length = total
+                        else:
+                            real_end = min(end, total - 1) if end is not None else total - 1
+                            new_cr = 'bytes %d-%d/%d' % (start, real_end, total)
+                            accept_ranges = True
+                            if end is not None:
+                                body_limit = max(0, real_end - start + 1)
+                                out_length = body_limit
+                            else:
+                                out_length = total - start
 
-            self.send_response(resp.status)
+            self.send_response(out_status)
             for key, val in resp.getheaders():
                 lk = key.lower()
                 if lk in HOP_HEADERS:
                     continue
-                if lk == 'content-range' and new_cr:
+                if lk == 'content-range' and (new_cr or force200):
                     continue
-                if lk == 'content-length' and body_limit is not None:
+                if lk == 'content-length' and out_length is not None:
                     continue
                 self.send_header(key, val)
             if new_cr:
                 self.send_header('Content-Range', new_cr)
-            if body_limit is not None:
-                self.send_header('Content-Length', str(body_limit))
+            if out_length is not None:
+                self.send_header('Content-Length', str(out_length))
+            if accept_ranges:
+                self.send_header('Accept-Ranges', 'bytes')
             self.send_header('Access-Control-Allow-Origin', '*')
             self.send_header('Access-Control-Allow-Headers', '*')
             self.send_header('Connection', 'close')
@@ -349,6 +371,15 @@ def run_check():
         assert st == 206 and m and len(body) == 100, (st, cr, len(body))
         assert int(m.group(1)) > 100000, 'Content-Range total 疑似仍被镜像: ' + cr
         log('[PASS] 非零起点 Range -> %s，body %d 字节' % (cr, len(body)))
+
+        smallest = min(files, key=lambda f: (f.get('endTime') or 0) - (f.get('startTime') or 0))
+        skey = urllib.parse.quote(smallest['key'], safe='')
+        st, hdr, body = proxy_request('/api/videoStream?key=' + skey + '&quality=origin&auth=' + auth)
+        cl = int(hdr.get('Content-Length', '0'))
+        assert st == 200 and hdr.get('Accept-Ranges') == 'bytes', (st, dict(hdr))
+        assert 'Content-Range' not in hdr, dict(hdr)
+        assert cl > 100000 and len(body) == cl, (cl, len(body))
+        log('[PASS] 无 Range GET -> 200 + Content-Length=%d + Accept-Ranges: bytes（边下边播）' % cl)
 
         st, _, body = proxy_request('/api/getExpiry?auth=' + auth, dst='https://example.com:443')
         assert st == 502 and b'host not allowed' in body, (st, body[:200])

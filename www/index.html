@@ -53,7 +53,17 @@
         <div class="segmented" id="tripTabs">
           <button data-kind="trips" class="active">行程记录</button>
           <button data-kind="charging">充电记录</button>
-          <button data-kind="current">当前行程</button>
+        </div>
+        <div class="card form-card filter-card">
+          <div class="date-filter">
+            <input class="input" id="tripStart" type="date" aria-label="开始日期">
+            <span class="filter-sep">至</span>
+            <input class="input" id="tripEnd" type="date" aria-label="结束日期">
+          </div>
+          <div class="action-row compact">
+            <button class="btn primary" id="tripFilterBtn">筛选</button>
+            <button class="btn" id="tripFilterReset">全部</button>
+          </div>
         </div>
         <div id="tripSummary" class="summary-row"></div>
         <div class="card chart-card" id="tripChartCard">
@@ -76,7 +86,6 @@
           <button data-type="0" class="active">哨兵</button>
           <button data-type="1">全景</button>
           <button data-type="2">缩时</button>
-          <button data-type="3">录屏</button>
         </div>
         <div class="section-label">日期目录</div>
         <div class="day-strip" id="videoDays"></div>

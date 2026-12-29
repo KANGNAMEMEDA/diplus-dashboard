@@ -12,7 +12,14 @@
     { name: '百公里电耗', unit: 'kWh', color: '#ff3b30' },
     { name: '充电功率', unit: 'kW', color: '#5ac8fa' },
     { name: '电池健康度SOH', unit: '', color: '#007aff' },
-    { name: '车内温度', unit: '°C', color: '#ff9500' }
+    { name: '车内温度', unit: '°C', color: '#ff9500' },
+    { name: '油量百分比', unit: '%', color: '#af52de' },
+    { name: '油续航里程', unit: 'km', color: '#ff9500' },
+    // 迪加接口参数名为「左前轮气压」等，原始值 ×100 = kPa，除以 100 显示为 bar
+    { name: '左前胎压', api: '左前轮气压', scale: 0.01, unit: 'bar', color: '#5ac8fa' },
+    { name: '右前胎压', api: '右前轮气压', scale: 0.01, unit: 'bar', color: '#5ac8fa' },
+    { name: '左后胎压', api: '左后轮气压', scale: 0.01, unit: 'bar', color: '#5ac8fa' },
+    { name: '右后胎压', api: '右后轮气压', scale: 0.01, unit: 'bar', color: '#5ac8fa' }
   ];
 
   const STATE_PARAMS = [
@@ -21,7 +28,7 @@
     '远程锁车状态', '主驾车门', '后备箱门'
   ];
 
-  const VIDEO_TYPES = { 0: '哨兵', 1: '全景', 2: '缩时', 3: '录屏' };
+  const VIDEO_TYPES = { 0: '哨兵', 1: '全景', 2: '缩时' };
   const STORAGE_NAMES = { 0: '内部存储', 1: 'TF/SD 卡', 2: 'USB 硬盘' };
 
   let cfg = loadCfg();
@@ -185,7 +192,7 @@
     $('refreshBtn').classList.add('spin');
     try {
       const results = await Promise.allSettled([
-        ...METRICS.map((m) => getVal(m.name, false)),
+        ...METRICS.map((m) => getVal(m.api || m.name, false)),
         ...STATE_PARAMS.map((n) => getVal(n, true))
       ]);
       const vals = results.map((r) => r.status === 'fulfilled' ? r.value : null);
@@ -228,8 +235,9 @@
 
   function renderMetrics(mvals) {
     $('metricGrid').innerHTML = METRICS.map((m, i) => {
-      const v = mvals[i];
-      const show = v !== null && v !== undefined ? fmt(v, Number(v) >= 100 ? 0 : 1) : '--';
+      const raw = mvals[i];
+      const v = raw !== null && raw !== undefined && m.scale ? Number(raw) * m.scale : raw;
+      const show = v !== null && v !== undefined && !isNaN(v) ? fmt(v, m.scale ? 2 : (Number(v) >= 100 ? 0 : 1)) : '--';
       return `<div class="card metric-card">
         <div class="metric-label"><span class="metric-dot" style="background:${m.color}"></span>${esc(m.name)}</div>
         <div class="metric-value">${show}${m.unit ? `<span class="metric-unit">${esc(m.unit)}</span>` : ''}</div>
@@ -303,7 +311,6 @@
   }
 
   function renderTripChart(rows, kind) {
-    if (kind === 'current') { $('tripChartCard').hidden = true; return; }
     $('tripChartCard').hidden = false;
     const cutoff = new Date();
     cutoff.setDate(cutoff.getDate() - 29);
@@ -353,33 +360,43 @@
     </svg>`;
   }
 
+  // 读取起止日期筛选（空 = 不限）；返回毫秒区间
+  function tripFilterRange() {
+    const s = $('tripStart').value;
+    const e = $('tripEnd').value;
+    return {
+      startMs: s ? new Date(s + 'T00:00:00').getTime() : 0,
+      endMs: e ? new Date(e + 'T23:59:59.999').getTime() : Infinity
+    };
+  }
+
   async function loadTrips() {
     try {
-      const before = Date.now() + 86400000;
+      const { startMs, endMs } = tripFilterRange();
+      const before = (isFinite(endMs) ? endMs : Date.now() + 86400000) + 1;
       let rows = [];
       if (tripKind === 'trips') {
-        const data = await api('/api/tripStatistics', { before, limit: 100 });
-        rows = Array.isArray(data) ? data : [];
+        const data = await api('/api/tripStatistics', { before, limit: 200 });
+        rows = (Array.isArray(data) ? data : []).filter((r) => {
+          const t = recordTime(r, 'trips');
+          return t >= startMs && t <= endMs;
+        });
         $('tripSummary').innerHTML = summaryBoxes([
           { k: '行程数', v: rows.length, u: '次' },
           { k: '总里程', v: fmt(rows.reduce((s, r) => s + (r.distanceKm || 0), 0), 1), u: 'km' },
-          { k: '净电耗', v: fmt(rows.reduce((s, r) => s + (r.electricNetKwh || 0), 0), 1), u: 'kWh' }
+          { k: '净电耗', v: fmt(rows.reduce((s, r) => s + (r.electricNetKwh || 0), 0), 1), u: 'kWh' },
+          { k: '油耗', v: fmt(rows.reduce((s, r) => s + (r.fuelDelta || 0), 0), 2), u: 'L' }
         ]);
-      } else if (tripKind === 'charging') {
-        const data = await api('/api/chargingSessions', { before, limit: 100 });
-        rows = Array.isArray(data) ? data : [];
+      } else {
+        const data = await api('/api/chargingSessions', { before, limit: 200 });
+        rows = (Array.isArray(data) ? data : []).filter((r) => {
+          const t = recordTime(r, 'charging');
+          return t >= startMs && t <= endMs;
+        });
         $('tripSummary').innerHTML = summaryBoxes([
           { k: '充电次数', v: rows.length, u: '次' },
           { k: '充入电量', v: fmt(rows.reduce((s, r) => s + (r.chargedEnergy || 0), 0), 1), u: 'kWh' },
           { k: '最大功率', v: fmt(Math.max(0, ...rows.map((r) => r.maxChargingPower || 0)), 1), u: 'kW' }
-        ]);
-      } else {
-        const data = await api('/api/currentTrip', {});
-        rows = data && typeof data === 'object' ? [data] : [];
-        $('tripSummary').innerHTML = summaryBoxes([
-          { k: '当前里程', v: fmt(data && data.distanceKm, 1), u: 'km' },
-          { k: '当前电耗', v: fmt(data && data.electricNetKwh, 1), u: 'kWh' },
-          { k: '平均速度', v: fmt(data && data.averageSpeedKph, 0), u: 'km/h' }
         ]);
       }
       renderTripChart(rows, tripKind);
@@ -577,6 +594,13 @@
     if (!b) return;
     tripKind = b.dataset.kind;
     $('tripTabs').querySelectorAll('button').forEach((x) => x.classList.toggle('active', x === b));
+    loadTrips();
+  });
+
+  $('tripFilterBtn').addEventListener('click', () => loadTrips());
+  $('tripFilterReset').addEventListener('click', () => {
+    $('tripStart').value = '';
+    $('tripEnd').value = '';
     loadTrips();
   });
 

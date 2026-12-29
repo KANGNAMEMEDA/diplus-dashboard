@@ -71,6 +71,9 @@ private final class ProxyConnection: NSObject {
     private var bytesForwarded = 0
     private var rangeStart: Int? = nil
     private var rangeEnd: Int? = nil
+    /// 客户端未带 Range 的 GET：改发 bytes=0- 探测真实大小，给客户端回 200+Content-Length，
+    /// 让 WebKit 识别支持 Range，从而边下边播（moov 在文件尾的 MP4 才不会被整段拖完）。
+    private var respond200 = false
     private let queue = DispatchQueue(label: "com.personal.diplus.proxy.conn")
     private var onFinish: ((ProxyConnection) -> Void)?
 
@@ -171,6 +174,10 @@ private final class ProxyConnection: NSObject {
         if let rangeValue = reqHeaders["range"], let parsed = ProxyConnection.parseSingleRange(rangeValue) {
             rangeStart = parsed.0
             rangeEnd = parsed.1
+        } else if method == "GET" {
+            rangeStart = 0
+            rangeEnd = nil
+            respond200 = true
         }
 
         let skip = ["host", "connection", "content-length", "accept-encoding", "origin", "proxy-connection", "keep-alive", "range"]
@@ -240,37 +247,56 @@ private final class ProxyConnection: NSObject {
                 !$0.lowercased().hasPrefix("access-control-allow-headers:")
             }
 
-            // 上游 206 + 我们改发过开放式 Range 时，用上游返回的真实 total 重写 Content-Range，
-            // 并按客户端请求的结尾截断 body。解析失败或非 206 时原样透传，不做截断。
+            // 上游 206 + 我们改发过开放式 Range 时，用上游返回的真实 total 重写响应：
+            // - 客户端原本带了 Range：回 206，重写 Content-Range，按结尾截断 body，并声明 Accept-Ranges；
+            // - 客户端没带 Range（respond200）：回 200 + Content-Length，剥掉 Content-Range，
+            //   同样声明 Accept-Ranges，让播放器走 Range 渐进加载（边下边播）。
+            // 解析失败或非 206 时原样透传，不做截断。
             bodyLimit = nil
             bytesForwarded = 0
             if let start = rangeStart {
                 let statusCode = Int(lines.first?.split(separator: " ").dropFirst().first.map(String.init) ?? "") ?? 0
                 if statusCode == 206, let total = ProxyConnection.contentRangeTotal(in: lines), total > start {
-                    let end = rangeEnd.map { min($0, total - 1) } ?? (total - 1)
-                    lines = lines.filter { !$0.lowercased().hasPrefix("content-range:") }
-                    lines.append("Content-Range: bytes \(start)-\(end)/\(total)")
                     let hasChunked = lines.contains { $0.lowercased().hasPrefix("transfer-encoding:") && $0.lowercased().contains("chunked") }
-                    let upstreamLength = lines.compactMap { line -> Int? in
-                        guard line.lowercased().hasPrefix("content-length:") else { return nil }
-                        return Int(line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces))
-                    }.first
-                    if let requestedEnd = rangeEnd {
-                        let limit = max(0, min(requestedEnd, total - 1) - start + 1)
-                        // 仅在 body 有明确长度（非 chunked）时才截断，避免破坏分块编码
-                        if !hasChunked {
-                            bodyLimit = limit
-                            lines = lines.filter { !$0.lowercased().hasPrefix("content-length:") }
-                            lines.append("Content-Length: \(limit)")
+                    if respond200 {
+                        lines[0] = "HTTP/1.1 200 OK"
+                        lines = lines.filter {
+                            !$0.lowercased().hasPrefix("content-range:") &&
+                            !$0.lowercased().hasPrefix("content-length:")
                         }
-                    } else if let upstreamLength = upstreamLength, !hasChunked {
-                        // 开放式请求：上游 Content-Length 即剩余全长，确保与 total 一致
-                        let expected = total - start
-                        if upstreamLength != expected {
-                            lines = lines.filter { !$0.lowercased().hasPrefix("content-length:") }
-                            lines.append("Content-Length: \(expected)")
+                        if !hasChunked {
+                            lines.append("Content-Length: \(total)")
+                        }
+                        lines.append("Accept-Ranges: bytes")
+                    } else {
+                        let end = rangeEnd.map { min($0, total - 1) } ?? (total - 1)
+                        lines = lines.filter { !$0.lowercased().hasPrefix("content-range:") }
+                        lines.append("Content-Range: bytes \(start)-\(end)/\(total)")
+                        lines.append("Accept-Ranges: bytes")
+                        let upstreamLength = lines.compactMap { line -> Int? in
+                            guard line.lowercased().hasPrefix("content-length:") else { return nil }
+                            return Int(line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces))
+                        }.first
+                        if let requestedEnd = rangeEnd {
+                            let limit = max(0, min(requestedEnd, total - 1) - start + 1)
+                            // 仅在 body 有明确长度（非 chunked）时才截断，避免破坏分块编码
+                            if !hasChunked {
+                                bodyLimit = limit
+                                lines = lines.filter { !$0.lowercased().hasPrefix("content-length:") }
+                                lines.append("Content-Length: \(limit)")
+                            }
+                        } else if let upstreamLength = upstreamLength, !hasChunked {
+                            // 开放式请求：上游 Content-Length 即剩余全长，确保与 total 一致
+                            let expected = total - start
+                            if upstreamLength != expected {
+                                lines = lines.filter { !$0.lowercased().hasPrefix("content-length:") }
+                                lines.append("Content-Length: \(expected)")
+                            }
                         }
                     }
+                } else if respond200 {
+                    // 上游忽略了 Range（如 JSON 接口直接回 200）：原样透传即可，不声明 Accept-Ranges
+                    respond200 = false
                 }
             }
 
