@@ -3,78 +3,75 @@ import Darwin
 import Capacitor
 import Security
 import CryptoKit
+import Network
 
-/// 精确证书指纹白名单：只信任 frp-act.com 的这张自签证书，其它域名一律拒绝。
+/// 精确证书指纹白名单：只信任 frp-act.com 的这张自签证书，其它一律拒绝。
 enum FrpCertPinning {
     static let trustedHost = "frp-act.com"
     // SakuraFrp Automatic TLS sn.776466882 (DNS: frp-act.com)
     // SHA-256(DER) = b371ec27c430caaf7b20f4bb3f342c41d6f098ba86cf6c0f5ee66abe82f5b8e2
     // 有效期: 2026-06-12 ~ 2027-06-12；证书更换后需同步更新此常量
     static let trustedCertDER = "MIIDODCCAiCgAwIBAgIELkfxwjANBgkqhkiG9w0BAQsFADBQMQswCQYDVQQGEwJDTjEtMCsGA1UEAxMkU2FrdXJhRnJwIEF1dG9tYXRpYyBUTFMgc24uNzc2NDY2ODgyMRIwEAYDVQQFEwk3NzY0NjY4ODIwHhcNMjYwNjEyMTUyMDI1WhcNMjcwNjEyMTUyMDI1WjBQMQswCQYDVQQGEwJDTjEtMCsGA1UEAxMkU2FrdXJhRnJwIEF1dG9tYXRpYyBUTFMgc24uNzc2NDY2ODgyMRIwEAYDVQQFEwk3NzY0NjY4ODIwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQC+nSCZVUnw0t/AGK8qgP4VipP3Jvv3AsA/L/H6fNZq6uxYXAWnHhEbpsKlKaDPbv5yzz6nZngfbHlUv54dTE6n1Irfbvbe3Md/K0FEkfyAVQ25HyzE14/OLDyn/I0eY5aVHS/PPCnWYJmgfzcYoQ3UA0EDbixXzkCBCImJmoEqVJtKFs0koRE/M2CKKjElhCGfTqZvJiUYmKP4X0CUAAKdyvelkTkHcMHf6q9NPyn/Z3B/Colmnhgf5gJJTecrfx+iTUJdJ862lUH+Cgm9jIiS9KBsqYtx95hWV+Ri7NDIHwtwh5pR/XvEvYsbkImwhbKk/kqrACMqAhwgdu6G+iQVAgMBAAGjGjAYMBYGA1UdEQQPMA2CC2ZycC1hY3QuY29tMA0GCSqGSIb3DQEBCwUAA4IBAQA4wtb4b04oUjrP93qggobP5uucjsUHSeJQSyi5qw5VA/MtRj0r6Qu0qQwpBj9o8r21986U5GpwlmWNmNNcVS5mnfWTi40ub5J/FScoeR2nZwF8UCoPhurcLYJwFVaNm5cQmiLdASz0VKR9pDlpqiTf+5pEKJJVT6ELIrcDd6+YkYc0roVb2DmcoILZKW3CXvlZaG+XnOEAb2ws7TwBvVAaxbItTFoYJpNI+XnBK/huUC5tdB0y6VE3bXP+KsXAnKfZUFrrEATzkBLFaFe4GTcHu62hUsgZqCiAuJXyJK8rrvQeyGi6UtcNB1DsBXoTc7OCkr6TQ3VUZnHEOP5LylFW"
+    static let expectedDER = Data(base64Encoded: trustedCertDER) ?? Data()
 
+    /// Network.framework 的底层 TLS 验证：指纹一致即放行，完全绕开 iOS 18.4+ 的 SecTrust 非 CA 证书限制。
+    static func makeTLSOptions() -> NWProtocolTLS.Options {
+        let tls = NWProtocolTLS.Options()
+        let verifyQueue = DispatchQueue(label: "com.personal.diplus.tls.verify")
+        sec_protocol_options_set_verify_block(tls.securityProtocolOptions,
+            { metadata, trustRef, complete in
+                var matched = false
+                let expected = FrpCertPinning.expectedDER
+                sec_protocol_metadata_access_peer_certificate_chain(metadata) { cert in
+                    if !matched && (SecCertificateCopyData(cert) as Data) == expected {
+                        matched = true
+                    }
+                }
+                if !matched {
+                    let trust = sec_trust_copy_ref(trustRef).takeRetainedValue()
+                    if let leaf = SecTrustGetCertificateAtIndex(trust, 0),
+                       (SecCertificateCopyData(leaf) as Data) == expected {
+                        matched = true
+                    }
+                }
+                complete(matched)
+            }, verifyQueue)
+        return tls
+    }
+
+    /// WKWebView 证书挑战回调（双保险，主链路已改走本地代理）
     static func accept(_ challenge: URLAuthenticationChallenge,
-                       completionHandler completion: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void,
-                       onReject: ((String) -> Void)? = nil,
-                       onNote: ((String) -> Void)? = nil) -> Bool {
+                       completionHandler completion: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) -> Bool {
         let space = challenge.protectionSpace
-        guard space.authenticationMethod == NSURLAuthenticationMethodServerTrust else {
-            onReject?("authMethod=\(space.authenticationMethod)")
+        guard space.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+              space.host == trustedHost,
+              challenge.previousFailureCount == 0,
+              let trust = space.serverTrust,
+              let leaf = SecTrustGetCertificateAtIndex(trust, 0),
+              (SecCertificateCopyData(leaf) as Data) == expectedDER else {
             return false
         }
-        guard let trust = space.serverTrust else {
-            onReject?("no serverTrust")
-            return false
-        }
-        guard space.host == trustedHost else {
-            onReject?("host=\(space.host) not allowed")
-            return false
-        }
-        guard challenge.previousFailureCount == 0 else {
-            onReject?("previousFailureCount=\(challenge.previousFailureCount)")
-            return false
-        }
-        guard let leaf = SecTrustGetCertificateAtIndex(trust, 0),
-              let expectedDER = Data(base64Encoded: trustedCertDER) else {
-            onReject?("no leaf certificate")
-            return false
-        }
-        let actualDER = SecCertificateCopyData(leaf) as Data
-        guard actualDER == expectedDER else {
-            onReject?("cert DER mismatch, sha256=\(SHA256.hash(data: actualDER).map { String(format: "%02x", $0) }.joined())")
-            return false
-        }
-
-        // 指纹已逐字节匹配，证书身份已确认；设为唯一信任锚点并附加例外以兼容 iOS 18.4+ 收紧策略
         SecTrustSetAnchorCertificates(trust, [leaf] as CFArray)
         SecTrustSetAnchorCertificatesOnly(trust, true)
-
         var evalError: CFError?
-        if !SecTrustEvaluateWithError(trust, &evalError) {
-            let reason = evalError.map { CFErrorCopyDescription($0) as String? } ?? nil
-            onNote?("eval failed: \(reason ?? "unknown"), retry with exceptions")
-            if let exceptions = SecTrustCopyExceptions(trust) {
-                SecTrustSetExceptions(trust, exceptions)
-                var retryError: CFError?
-                if !SecTrustEvaluateWithError(trust, &retryError) {
-                    let retryReason = retryError.map { CFErrorCopyDescription($0) as String? } ?? nil
-                    onNote?("eval after exceptions failed: \(retryReason ?? "unknown")")
-                }
-            } else {
-                onNote?("SecTrustCopyExceptions returned nil")
-            }
+        if !SecTrustEvaluateWithError(trust, &evalError),
+           let exceptions = SecTrustCopyExceptions(trust) {
+            SecTrustSetExceptions(trust, exceptions)
         }
-
         completion(.useCredential, URLCredential(trust: trust))
         return true
     }
 }
 
-/// 单个本地代理连接：解析前端请求里的 __dst，转发到真实地址并流式回传响应。
-private final class ProxyConnection: NSObject, URLSessionDelegate, URLSessionDataDelegate {
+/// 单个本地代理连接：解析 __dst，用 Network.framework 直连上游并按指纹校验 TLS，原始 HTTP 流透传。
+private final class ProxyConnection: NSObject {
     private let clientFD: Int32
-    private var session: URLSession?
+    private var upstream: NWConnection?
     private var wroteHeader = false
-    private var tlsNote = ""
+    private var pending = Data()
+    private var finished = false
+    private var timeoutItem: DispatchWorkItem?
+    private let queue = DispatchQueue(label: "com.personal.diplus.proxy.conn")
     private var onFinish: ((ProxyConnection) -> Void)?
 
     init(clientFD: Int32, onFinish: @escaping (ProxyConnection) -> Void) {
@@ -116,85 +113,109 @@ private final class ProxyConnection: NSObject, URLSessionDelegate, URLSessionDat
 
         guard let components = URLComponents(string: rawPath),
               let dstValue = components.queryItems?.first(where: { $0.name == "__dst" })?.value,
-              let targetBase = URL(string: dstValue) else {
-            ProxyIO.writeAll(clientFD, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-            finish()
+              let targetBase = URL(string: dstValue),
+              let host = targetBase.host,
+              targetBase.scheme == "https",
+              host == FrpCertPinning.trustedHost,
+              let port = targetBase.port.map({ UInt16($0) }),
+              let nwPort = NWEndpoint.Port(rawValue: port) else {
+            fail("invalid or untrusted __dst")
             return
         }
 
         var targetComponents = components
         targetComponents.queryItems = components.queryItems?.filter { $0.name != "__dst" }
-        guard let targetURL = targetComponents.url(relativeTo: targetBase)?.absoluteURL else {
-            ProxyIO.writeAll(clientFD, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-            finish()
-            return
-        }
+        let targetPath = (targetComponents.percentEncodedPath.isEmpty ? "/" : targetComponents.percentEncodedPath) +
+            (targetComponents.percentEncodedQuery.map { "?" + $0 } ?? "")
 
-        var request = URLRequest(url: targetURL)
-        request.httpMethod = method
-        request.timeoutInterval = 20
-        let skip = ["host", "connection", "content-length", "accept-encoding", "origin"]
-        for (k, v) in reqHeaders where !skip.contains(k) {
-            request.setValue(v, forHTTPHeaderField: k)
-        }
-
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 20
-        config.timeoutIntervalForResource = 120
-        config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
-        self.session = session
-        session.dataTask(with: request).resume()
-    }
-
-    func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
-                    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
-        if FrpCertPinning.accept(challenge, completionHandler: completionHandler,
-                                 onReject: { [weak self] in self?.tlsNote = "TLS pin rejected: " + $0 },
-                                 onNote: { [weak self] in self?.tlsNote = $0 }) {
-            return
-        }
-        completionHandler(.rejectProtectionSpace, nil)
-    }
-
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
-                    didReceive response: URLResponse,
-                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
-        let http = response as? HTTPURLResponse
-        let code = http?.statusCode ?? 200
-        var header = "HTTP/1.1 \(code) \(HTTPURLResponse.localizedString(forStatusCode: code))\r\n"
-        var hasContentType = false
-        for (rawKey, rawVal) in http?.allHeaderFields ?? [:] {
-            guard let key = rawKey as? String, let val = rawVal as? String else { continue }
-            let lower = key.lowercased()
-            if ["transfer-encoding", "connection", "content-encoding", "access-control-allow-origin"].contains(lower) {
-                continue
+        var body = Data()
+        if let len = Int(reqHeaders["content-length"] ?? ""), len > 0 {
+            var one = UInt8(0)
+            for _ in 0..<len {
+                let n = recv(clientFD, &one, 1, 0)
+                if n <= 0 { break }
+                body.append(one)
             }
-            if lower == "content-type" { hasContentType = true }
-            header += "\(key): \(val)\r\n"
         }
-        if !hasContentType { header += "Content-Type: application/octet-stream\r\n" }
-        header += "Access-Control-Allow-Origin: *\r\n" +
-                  "Access-Control-Allow-Headers: *\r\n" +
-                  "Connection: close\r\n\r\n"
-        wroteHeader = true
-        ProxyIO.writeAll(clientFD, header)
-        completionHandler(.allow)
+
+        let skip = ["host", "connection", "content-length", "accept-encoding", "origin", "proxy-connection", "keep-alive"]
+        var requestText = "\(method) \(targetPath) HTTP/1.1\r\nHost: \(host):\(port)\r\n"
+        for (k, v) in reqHeaders where !skip.contains(k) {
+            requestText += "\(k): \(v)\r\n"
+        }
+        requestText += "Connection: close\r\n\r\n"
+        let requestData = (requestText.data(using: .utf8) ?? Data()) + body
+
+        let params = NWParameters(tls: FrpCertPinning.makeTLSOptions(), tcp: NWProtocolTCP.Options())
+        let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: params)
+        self.upstream = conn
+        conn.stateUpdateHandler = { [weak self] state in
+            if case .failed(let err) = state {
+                self?.fail("TLS/connection failed: \(err.localizedDescription)")
+            }
+        }
+        conn.start(queue: queue)
+
+        let item = DispatchWorkItem { [weak self] in
+            self?.fail("upstream timeout")
+        }
+        timeoutItem = item
+        queue.asyncAfter(deadline: .now() + 25, execute: item)
+
+        conn.send(content: requestData, completion: .contentProcessed { [weak self] err in
+            if let err = err {
+                self?.fail("send failed: \(err.localizedDescription)")
+            }
+        })
+        receiveLoop(conn)
     }
 
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        ProxyIO.writeAll(clientFD, data)
+    private func receiveLoop(_ conn: NWConnection) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
+            guard let self = self else { return }
+            if let data = data, !data.isEmpty {
+                self.handleDownstream(data)
+            }
+            if let error = error {
+                self.fail("receive error: \(error.localizedDescription)")
+                return
+            }
+            if isComplete {
+                self.finish()
+                return
+            }
+            self.receiveLoop(conn)
+        }
     }
 
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+    private func handleDownstream(_ data: Data) {
         if !wroteHeader {
-            let nsErr = error as NSError?
-            let msg = error?.localizedDescription ?? "Upstream error"
-            let code = nsErr?.code ?? 0
-            let domain = nsErr?.domain ?? "NSURLErrorDomain"
-            var detail = "Proxy error: \(msg) [\(domain) \(code)]"
-            if !tlsNote.isEmpty { detail += " | \(tlsNote)" }
-            let body = detail.data(using: .utf8) ?? Data()
+            pending.append(data)
+            guard let range = pending.range(of: Data("\r\n\r\n".utf8)) else { return }
+            var text = String(data: Data(pending.prefix(range.lowerBound)), encoding: .utf8) ?? ""
+            // 移除上游 Connection 头，改为 close，并补 CORS 头；其余头与分块编码原样透传
+            let kept = text.split(separator: "\r\n").filter {
+                !$0.lowercased().hasPrefix("connection:") &&
+                !$0.lowercased().hasPrefix("access-control-allow-origin:") &&
+                !$0.lowercased().hasPrefix("access-control-allow-headers:")
+            }
+            text = kept.joined(separator: "\r\n") +
+                "\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nConnection: close\r\n\r\n"
+            let rest = Data(pending.suffix(from: range.upperBound))
+            pending = Data()
+            wroteHeader = true
+            timeoutItem?.cancel()
+            ProxyIO.writeAll(clientFD, text.data(using: .utf8) ?? Data())
+            if !rest.isEmpty { ProxyIO.writeAll(clientFD, rest) }
+        } else {
+            ProxyIO.writeAll(clientFD, data)
+        }
+    }
+
+    private func fail(_ reason: String) {
+        guard !finished else { return }
+        if !wroteHeader {
+            let body = ("Proxy error: " + reason).data(using: .utf8) ?? Data()
             ProxyIO.writeAll(clientFD, "HTTP/1.1 502 Bad Gateway\r\n" +
                 "Content-Type: text/plain; charset=utf-8\r\n" +
                 "Access-Control-Allow-Origin: *\r\n" +
@@ -205,11 +226,12 @@ private final class ProxyConnection: NSObject, URLSessionDelegate, URLSessionDat
     }
 
     private func finish() {
-        guard let cb = onFinish else { return }
-        onFinish = nil
-        session?.invalidateAndCancel()
+        guard !finished else { return }
+        finished = true
+        timeoutItem?.cancel()
+        upstream?.cancel()
         close(clientFD)
-        cb(self)
+        onFinish?(self)
     }
 }
 
