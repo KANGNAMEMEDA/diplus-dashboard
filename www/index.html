@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, maximum-scale=1.0, user-scalable=no">
+  <meta name="theme-color" content="#f2f2f7">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="迪加看板">
+  <link rel="manifest" href="manifest.json">
+  <link rel="stylesheet" href="styles.css">
+  <title>迪加车辆看板</title>
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="topbar-row">
+        <div>
+          <h1 id="pageTitle">车况</h1>
+          <p class="subtitle" id="connectionText">未连接车机</p>
+        </div>
+        <button class="icon-btn" id="refreshBtn" aria-label="刷新" title="刷新">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+        </button>
+      </div>
+      <div class="conn-pill" id="connPill"><span class="conn-dot"></span><span id="connLabel">等待连接</span></div>
+    </header>
+
+    <main class="content" id="content">
+      <!-- 车况 -->
+      <section class="page active" id="page-status">
+        <div class="hero-card card">
+          <div class="hero-left">
+            <div class="hero-label">电量百分比</div>
+            <div class="hero-value"><span id="heroSoc">--</span><small>%</small></div>
+            <div class="hero-sub" id="heroRange">电续航 -- km</div>
+          </div>
+          <div class="hero-bars">
+            <div class="soc-track"><div class="soc-fill" id="socFill"></div></div>
+            <div class="hero-meta" id="heroMeta">等待读取车辆数据</div>
+          </div>
+        </div>
+
+        <div class="section-label">实时参数</div>
+        <div class="metric-grid" id="metricGrid"></div>
+
+        <div class="section-label">车辆状态</div>
+        <div class="card list-card" id="stateList"></div>
+      </section>
+
+      <!-- 行程 -->
+      <section class="page" id="page-trips">
+        <div class="segmented" id="tripTabs">
+          <button data-kind="trips" class="active">行程记录</button>
+          <button data-kind="charging">充电记录</button>
+          <button data-kind="current">当前行程</button>
+        </div>
+        <div id="tripSummary" class="summary-row"></div>
+        <div class="card chart-card" id="tripChartCard">
+          <div class="chart-head">
+            <div>
+              <div class="chart-title" id="tripChartTitle">近 30 天里程</div>
+              <div class="chart-sub" id="tripChartSub"></div>
+            </div>
+            <div class="chart-value" id="tripChartTotal"></div>
+          </div>
+          <div class="chart-wrap" id="tripChartWrap"></div>
+        </div>
+        <div class="section-label">明细</div>
+        <div class="card list-card" id="tripList"></div>
+      </section>
+
+      <!-- 视频 -->
+      <section class="page" id="page-video">
+        <div class="segmented" id="videoTypeTabs">
+          <button data-type="0" class="active">哨兵</button>
+          <button data-type="1">全景</button>
+          <button data-type="2">缩时</button>
+          <button data-type="3">录屏</button>
+        </div>
+        <div class="section-label">日期目录</div>
+        <div class="day-strip" id="videoDays"></div>
+        <div class="section-label">视频列表 <span id="videoCount" class="count"></span></div>
+        <div class="video-grid" id="videoList"></div>
+      </section>
+
+      <!-- 设置 -->
+      <section class="page" id="page-settings">
+        <div class="section-label">访问地址（樱花 FRP）</div>
+        <div class="card form-card">
+          <label class="field-label" for="accessProtocol">协议</label>
+          <select class="input" id="accessProtocol">
+            <option value="http" selected>HTTP（TCP 透传，默认）</option>
+            <option value="https">HTTPS（域名映射）</option>
+          </select>
+          <label class="field-label" for="carIp">访问地址（IP 或 FRP 域名）</label>
+          <input class="input" id="carIp" type="text" placeholder="如 123.45.67.89 或 abc.free.frp.one">
+          <label class="field-label" for="carPort">端口</label>
+          <input class="input" id="carPort" type="number" value="8988" placeholder="FRP 映射端口，或车机本地 8988">
+          <label class="field-label" for="authCode">授权字符串 auth（按需填写）</label>
+          <input class="input" id="authCode" type="text" placeholder="留空则不带该参数">
+          <label class="field-label" for="autoRefresh">自动刷新间隔</label>
+          <select class="input" id="autoRefresh">
+            <option value="0">关闭</option>
+            <option value="5">5 秒</option>
+            <option value="15" selected>15 秒</option>
+            <option value="30">30 秒</option>
+            <option value="60">60 秒</option>
+          </select>
+          <div class="action-row compact">
+            <button class="btn primary" id="testBtn">测试连接</button>
+            <button class="btn" id="saveCfgBtn">保存配置</button>
+          </div>
+          <div class="status-line" id="testStatus"></div>
+          <p class="hint">填写樱花 FRP 控制台显示的公网地址与映射端口（隧道本地目标为车机 IP:8988），即可用流量跨局域网访问。也可直接粘贴完整地址如 <code>http://abc.free.frp.one:12345</code>，保存时会自动拆分协议、地址和端口。</p>
+        </div>
+
+        <div class="section-label">安装与自签名说明</div>
+        <div class="card guide-card">
+          <details open>
+            <summary>首次安装（Windows + iPhone，免费 Apple ID）</summary>
+            <ol>
+              <li>用 GitHub Actions 构建并下载 <code>MyDashboard-unsigned.ipa</code>。</li>
+              <li>电脑安装 Apple 官网版 iTunes 与 iCloud（不要用 Microsoft Store 版），再装 Sideloadly。</li>
+              <li>数据线连接 iPhone，解锁并点「信任此电脑」。</li>
+              <li>把 IPA 拖入 Sideloadly，填 Apple ID（建议用备用号），点 Start 并完成双重认证。</li>
+              <li>出现 Done 后，iPhone 打开「设置 › 隐私与安全性 › 开发者模式」并重启确认。</li>
+            </ol>
+          </details>
+          <details>
+            <summary>7 天到期续签（不删 App，数据保留）</summary>
+            <ol>
+              <li>保持 Sideloadly 后台 Daemon 与 Wi-Fi 续签开启，同局域网可自动续签。</li>
+              <li>或重新连数据线，用同一个 Apple ID 再点一次 Start 覆盖安装。</li>
+              <li>必须使用同一个 Apple ID 与相同 Bundle ID，否则会被识别为新 App。</li>
+            </ol>
+          </details>
+          <details>
+            <summary>连不上车机的排查顺序</summary>
+            <ol>
+              <li>确认樱花 FRP 隧道在线，且本地目标指向车机 IP:8988，车机迪加已开启「三方应用接口」。</li>
+              <li>核对控制台显示的公网地址与映射端口，是否与设置页一致；协议一般选 HTTP。</li>
+              <li>在设置页点「测试连接」，应返回迪加 versionName；若超时，检查 FRP 流量/带宽限制。</li>
+              <li>核对 auth 授权字符串是否与车机一致。若直连车机 Wi-Fi，需到「设置 › 隐私与安全性 › 本地网络」允许本 App。</li>
+            </ol>
+          </details>
+        </div>
+      </section>
+    </main>
+
+    <nav class="tabbar">
+      <button class="tab active" data-page="status">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v20M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg>
+        <span>车况</span>
+      </button>
+      <button class="tab" data-page="trips">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 17 9 11 13 15 21 7"/><polyline points="15 7 21 7 21 13"/></svg>
+        <span>行程</span>
+      </button>
+      <button class="tab" data-page="video">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="14" height="14" rx="2"/><polygon points="16 10 22 7 22 17 16 14"/></svg>
+        <span>视频</span>
+      </button>
+      <button class="tab" data-page="settings">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        <span>设置</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- 视频播放器 -->
+  <div class="modal-mask" id="playerMask" hidden>
+    <div class="player-box">
+      <div class="player-head">
+        <span id="playerTitle">视频播放</span>
+        <button class="player-close" id="playerClose" aria-label="关闭">✕</button>
+      </div>
+      <video id="playerVideo" controls playsinline webkit-playsinline preload="metadata"></video>
+      <div class="action-row compact">
+        <button class="btn primary" id="qualityOrigin">原画</button>
+        <button class="btn" id="qualityStandard">预览画质</button>
+        <button class="btn" id="copyStreamUrl">复制链接</button>
+      </div>
+      <div class="status-line" id="playerStatus"></div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast" hidden></div>
+  <script src="app.js"></script>
+</body>
+</html>

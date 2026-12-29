@@ -1,0 +1,602 @@
+(function () {
+  'use strict';
+
+  const CFG_KEY = 'diplus_dashboard_cfg.v1';
+  const COLORS = ['#007aff', '#34c759', '#ff9500', '#af52de', '#ff3b30', '#5ac8fa'];
+
+  const METRICS = [
+    { name: '电量百分比', unit: '%', color: '#34c759' },
+    { name: '电续航里程', unit: 'km', color: '#007aff' },
+    { name: '里程值', unit: 'km', color: '#af52de' },
+    { name: '车速', unit: 'km/h', color: '#ff9500' },
+    { name: '百公里电耗', unit: 'kWh', color: '#ff3b30' },
+    { name: '充电功率', unit: 'kW', color: '#5ac8fa' },
+    { name: '电池健康度SOH', unit: '', color: '#007aff' },
+    { name: '车内温度', unit: '°C', color: '#ff9500' }
+  ];
+
+  const STATE_PARAMS = [
+    '档位', '电源状态', '整车工作模式', '充电状态',
+    '充电枪插枪状态', '电池管理状态', '空调状态',
+    '远程锁车状态', '主驾车门', '后备箱门'
+  ];
+
+  const VIDEO_TYPES = { 0: '哨兵', 1: '全景', 2: '缩时', 3: '录屏' };
+  const STORAGE_NAMES = { 0: '内部存储', 1: 'TF/SD 卡', 2: 'USB 硬盘' };
+
+  let cfg = loadCfg();
+  let tripKind = 'trips';
+  let videoType = 0;
+  let videoDay = '';
+  let videoItems = [];
+  let currentVideo = null;
+  const coverCache = {};
+  let timer = null;
+  let busy = false;
+
+  const $ = (id) => document.getElementById(id);
+
+  function loadCfg() {
+    try {
+      const c = JSON.parse(localStorage.getItem(CFG_KEY) || '{}');
+      return {
+        protocol: c.protocol || 'http',
+        ip: c.ip || '',
+        port: c.port || 8988,
+        auth: c.auth || '',
+        autoRefresh: c.autoRefresh === undefined ? 15 : Number(c.autoRefresh)
+      };
+    } catch (e) {
+      return { protocol: 'http', ip: '', port: 8988, auth: '', autoRefresh: 15 };
+    }
+  }
+
+  function parseAddress(raw, fallbackProto, fallbackPort) {
+    let protocol = fallbackProto || 'http';
+    let host = String(raw || '').trim();
+    let port = fallbackPort || 8988;
+    const urlMatch = host.match(/^(https?):\/\/([^/?#]+)/i);
+    if (urlMatch) {
+      protocol = urlMatch[1].toLowerCase();
+      host = urlMatch[2];
+    }
+    host = host.replace(/\/.*$/, '');
+    const colon = host.lastIndexOf(':');
+    if (colon > 0 && /^\d+$/.test(host.slice(colon + 1))) {
+      port = Number(host.slice(colon + 1)) || port;
+      host = host.slice(0, colon);
+    } else if (colon > 0 && host.startsWith('[') && host.endsWith(']')) {
+      host = host.slice(1, -1);
+    }
+    return { protocol, host: host.trim(), port };
+  }
+
+  function saveCfg() {
+    const parsed = parseAddress($('carIp').value, $('accessProtocol').value, Number($('carPort').value));
+    cfg.protocol = parsed.protocol;
+    cfg.ip = parsed.host;
+    cfg.port = parsed.port;
+    cfg.auth = $('authCode').value.trim();
+    cfg.autoRefresh = Number($('autoRefresh').value) || 0;
+    $('accessProtocol').value = cfg.protocol;
+    $('carIp').value = cfg.ip;
+    $('carPort').value = cfg.port;
+    localStorage.setItem(CFG_KEY, JSON.stringify(cfg));
+    resetTimer();
+    updateConnText();
+  }
+
+  function baseUrl() {
+    if (!cfg.ip) return '';
+    return `${cfg.protocol}://${cfg.ip}:${cfg.port}`;
+  }
+
+  function esc(s) {
+    return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
+
+  function fmt(n, digits) {
+    if (n === null || n === undefined || isNaN(n)) return '—';
+    const d = digits === undefined ? 1 : digits;
+    return Number(n).toLocaleString('zh-CN', { maximumFractionDigits: d });
+  }
+
+  function toast(msg) {
+    const el = $('toast');
+    el.textContent = msg;
+    el.hidden = false;
+    clearTimeout(toast._t);
+    toast._t = setTimeout(() => { el.hidden = true; }, 2800);
+  }
+
+  function buildUrl(path, params) {
+    const base = baseUrl();
+    if (!base) return '';
+    const q = new URLSearchParams();
+    Object.entries(params || {}).forEach(([k, v]) => {
+      if (v !== undefined && v !== null && v !== '') q.set(k, String(v));
+    });
+    if (cfg.auth) q.set('auth', cfg.auth);
+    const qs = q.toString();
+    return base + path + (qs ? '?' + qs : '');
+  }
+
+  async function api(path, params) {
+    const url = buildUrl(path, params);
+    if (!url) throw new Error('请先在「设置」填写访问地址');
+    const ctrl = new AbortController();
+    const tid = setTimeout(() => ctrl.abort(), 8000);
+    try {
+      const res = await fetch(url, { signal: ctrl.signal, cache: 'no-store', headers: { 'Accept': 'application/json' } });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const text = await res.text();
+      try { return JSON.parse(text); } catch (e) { throw new Error('返回非 JSON'); }
+    } finally {
+      clearTimeout(tid);
+    }
+  }
+
+  async function getVal(name, status) {
+    const data = await api('/api/getVal', { name, status: status ? 'true' : 'false' });
+    if (!data || data.success === false) return null;
+    return data.val;
+  }
+
+  function setConn(ok, text) {
+    const pill = $('connPill');
+    pill.classList.toggle('ok', ok === true);
+    pill.classList.toggle('err', ok === false);
+    $('connLabel').textContent = text;
+  }
+
+  function updateConnText() {
+    $('connectionText').textContent = cfg.ip ? `${baseUrl()}` : '未配置访问地址，请前往「设置」';
+  }
+
+  // ---------- 车况 ----------
+  async function loadStatus() {
+    if (busy) return;
+    busy = true;
+    $('refreshBtn').classList.add('spin');
+    try {
+      const results = await Promise.allSettled([
+        ...METRICS.map((m) => getVal(m.name, false)),
+        ...STATE_PARAMS.map((n) => getVal(n, true))
+      ]);
+      const vals = results.map((r) => r.status === 'fulfilled' ? r.value : null);
+      const okCount = vals.filter((v) => v !== null && v !== undefined).length;
+      const meta = await api('/api/getExpiry', {}).catch(() => null);
+
+      const mvals = vals.slice(0, METRICS.length);
+      const svals = vals.slice(METRICS.length);
+
+      if (okCount === 0) {
+        setConn(false, '读取失败，请检查 FRP 隧道与访问地址');
+      } else {
+        setConn(true, `已连接 · ${okCount}/${METRICS.length + STATE_PARAMS.length} 项可读` +
+          (meta && meta.versionName ? ' · 迪加 ' + meta.versionName : ''));
+      }
+
+      renderHero(mvals);
+      renderMetrics(mvals);
+      renderStates(svals);
+    } catch (e) {
+      setConn(false, e.message);
+      toast(e.message);
+    } finally {
+      busy = false;
+      $('refreshBtn').classList.remove('spin');
+    }
+  }
+
+  function renderHero(mvals) {
+    const soc = mvals[0];
+    const range = mvals[1];
+    const pct = soc !== null && soc !== undefined ? Math.max(0, Math.min(100, Number(soc) || 0)) : 0;
+    $('heroSoc').textContent = soc !== null && soc !== undefined ? fmt(soc, 1) : '--';
+    $('socFill').style.width = pct + '%';
+    $('heroRange').textContent = `电续航 ${range !== null && range !== undefined ? fmt(range, 0) : '--'} km`;
+    const mileage = mvals[2];
+    const speed = mvals[3];
+    $('heroMeta').textContent = `总里程 ${mileage !== null && mileage !== undefined ? fmt(mileage, 1) : '--'} km · 当前车速 ${speed !== null && speed !== undefined ? fmt(speed, 0) : '--'} km/h`;
+  }
+
+  function renderMetrics(mvals) {
+    $('metricGrid').innerHTML = METRICS.map((m, i) => {
+      const v = mvals[i];
+      const show = v !== null && v !== undefined ? fmt(v, Number(v) >= 100 ? 0 : 1) : '--';
+      return `<div class="card metric-card">
+        <div class="metric-label"><span class="metric-dot" style="background:${m.color}"></span>${esc(m.name)}</div>
+        <div class="metric-value">${show}${m.unit ? `<span class="metric-unit">${esc(m.unit)}</span>` : ''}</div>
+      </div>`;
+    }).join('');
+  }
+
+  function renderStates(svals) {
+    $('stateList').innerHTML = STATE_PARAMS.map((name, i) => {
+      const v = svals[i];
+      const text = v !== null && v !== undefined ? String(v) : '不可用';
+      return `<div class="row">
+        <div class="row-left"><div class="row-title">${esc(name)}</div></div>
+        <div class="row-right"><span class="row-value" style="font-size:13.5px;color:${v === null ? 'var(--text-3)' : 'var(--text)'}">${esc(text)}</span></div>
+      </div>`;
+    }).join('');
+  }
+
+  // ---------- 行程 / 充电 ----------
+  function fmtTime(ms) {
+    if (!ms) return '—';
+    const d = new Date(ms);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ` +
+      `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  }
+
+  function fmtDur(ms) {
+    if (!ms) return '—';
+    const min = Math.round(ms / 60000);
+    return min >= 60 ? `${Math.floor(min / 60)}小时${min % 60}分` : `${min}分钟`;
+  }
+
+  function summaryBoxes(items) {
+    return items.map((b) => `<div class="summary-box"><div class="k">${esc(b.k)}</div><div class="v">${esc(b.v)}<span class="u">${esc(b.u || '')}</span></div></div>`).join('');
+  }
+
+  function renderTripList(rows, kind) {
+    if (!rows.length) { $('tripList').innerHTML = '<div class="empty">暂无记录</div>'; return; }
+    const html = rows.slice().reverse().map((r) => {
+      if (kind === 'trips') {
+        return `<div class="row">
+          <div class="row-left">
+            <div class="row-title">${fmtTime(r.startWallMs)}</div>
+            <div class="row-sub">平均 ${fmt(r.averageSpeedKph, 0)} km/h · ${fmtDur(r.totalDurationMs)} · SOC ${fmt(r.socStart, 0)}%→${fmt(r.socEnd, 0)}%</div>
+          </div>
+          <div class="row-right"><div class="row-value">${fmt(r.distanceKm, 1)} km</div><div class="row-sub">${fmt(r.electricNetKwh, 1)} kWh</div></div>
+        </div>`;
+      }
+      if (kind === 'charging') {
+        return `<div class="row">
+          <div class="row-left">
+            <div class="row-title">${fmtTime(r.plugInWallMs || r.firstChargeWallMs)}</div>
+            <div class="row-sub">${fmtDur(r.chargingDurationMs)} · 峰值 ${fmt(r.maxChargingPower, 1)} kW · SOH ${fmt(r.batterySoh, 0)}%</div>
+          </div>
+          <div class="row-right"><div class="row-value">${fmt(r.chargedEnergy, 1)} kWh</div><div class="row-sub">${fmt(r.chargeStartSoc, 0)}%→${fmt(r.chargeEndSoc, 0)}%</div></div>
+        </div>`;
+      }
+      return Object.entries(r || {}).slice(0, 24).map(([k, v]) =>
+        `<div class="row"><div class="row-left"><div class="row-title" style="font-size:13px">${esc(k)}</div></div><div class="row-right"><span class="row-value" style="font-size:13px">${esc(typeof v === 'object' ? JSON.stringify(v) : v)}</span></div></div>`
+      ).join('');
+    }).join('');
+    $('tripList').innerHTML = html;
+  }
+
+  function renderTripChart(rows, kind) {
+    if (kind === 'current') { $('tripChartCard').hidden = true; return; }
+    $('tripChartCard').hidden = false;
+    const cutoff = new Date();
+    cutoff.setDate(cutoff.getDate() - 29);
+    const minDay = cutoff.toISOString().slice(0, 10);
+    const byDay = {};
+    rows.forEach((r) => {
+      const ms = kind === 'trips' ? r.startWallMs : (r.plugInWallMs || r.firstChargeWallMs);
+      if (!ms) return;
+      const d = new Date(ms).toISOString().slice(0, 10);
+      if (d < minDay) return;
+      const v = kind === 'trips' ? (r.distanceKm || 0) : (r.chargedEnergy || 0);
+      byDay[d] = (byDay[d] || 0) + v;
+    });
+    const series = Object.keys(byDay).sort().map((d) => ({ date: d, value: byDay[d] }));
+    const unit = kind === 'trips' ? 'km' : 'kWh';
+    const total = series.reduce((s, x) => s + x.value, 0);
+    $('tripChartTitle').textContent = kind === 'trips' ? '近 30 天里程' : '近 30 天充电量';
+    $('tripChartSub').textContent = `${series.length} 天有记录`;
+    $('tripChartTotal').textContent = `${fmt(total, 1)} ${unit}`;
+    $('tripChartWrap').innerHTML = sparkSvg(series, kind === 'trips' ? '#007aff' : '#34c759');
+  }
+
+  function sparkSvg(rows, color) {
+    const W = 320, H = 150, L = 8, R = 8, T = 14, B = 24;
+    if (!rows.length) return '<div class="empty">该区间暂无数据</div>';
+    const vals = rows.map((r) => r.value);
+    let min = Math.min(...vals), max = Math.max(...vals);
+    if (min === max) { min -= 1; max += 1; }
+    const pad = (max - min) * 0.12;
+    min -= pad; max += pad;
+    const x = (i) => L + (rows.length === 1 ? (W - L - R) / 2 : i * (W - L - R) / (rows.length - 1));
+    const y = (v) => T + (1 - (v - min) / (max - min)) * (H - T - B);
+    const pts = rows.map((r, i) => [x(i), y(r.value)]);
+    const line = pts.map((p, i) => `${i ? 'L' : 'M'}${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(' ');
+    const area = `${line} L${pts[pts.length - 1][0].toFixed(1)},${H - B} L${pts[0][0].toFixed(1)},${H - B} Z`;
+    const gid = 'grad' + Math.floor(Math.random() * 100000);
+    const dots = pts.map((p, i) => `<circle cx="${p[0].toFixed(1)}" cy="${p[1].toFixed(1)}" r="2.6" fill="${color}"/>` +
+      (i === pts.length - 1 ? `<text x="${Math.min(p[0], W - 44).toFixed(1)}" y="${(p[1] - 8).toFixed(1)}" font-size="11" font-weight="600" fill="${color}">${fmt(rows[i].value, 1)}</text>` : '')).join('');
+    return `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="趋势图">
+      <defs><linearGradient id="${gid}" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="${color}" stop-opacity="0.26"/><stop offset="100%" stop-color="${color}" stop-opacity="0"/></linearGradient></defs>
+      <line x1="${L}" y1="${H - B}" x2="${W - R}" y2="${H - B}" stroke="currentColor" stroke-opacity="0.12"/>
+      <path d="${area}" fill="url(#${gid})"/>
+      <path d="${line}" fill="none" stroke="${color}" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/>
+      ${dots}
+      <text x="${L}" y="${H - 5}" font-size="10" fill="var(--text-3)">${rows[0].date.slice(5)}</text>
+      <text x="${W - R}" y="${H - 5}" font-size="10" text-anchor="end" fill="var(--text-3)">${rows[rows.length - 1].date.slice(5)}</text>
+    </svg>`;
+  }
+
+  async function loadTrips() {
+    try {
+      const before = Date.now() + 86400000;
+      let rows = [];
+      if (tripKind === 'trips') {
+        const data = await api('/api/tripStatistics', { before, limit: 100 });
+        rows = Array.isArray(data) ? data : [];
+        $('tripSummary').innerHTML = summaryBoxes([
+          { k: '行程数', v: rows.length, u: '次' },
+          { k: '总里程', v: fmt(rows.reduce((s, r) => s + (r.distanceKm || 0), 0), 1), u: 'km' },
+          { k: '净电耗', v: fmt(rows.reduce((s, r) => s + (r.electricNetKwh || 0), 0), 1), u: 'kWh' }
+        ]);
+      } else if (tripKind === 'charging') {
+        const data = await api('/api/chargingSessions', { before, limit: 100 });
+        rows = Array.isArray(data) ? data : [];
+        $('tripSummary').innerHTML = summaryBoxes([
+          { k: '充电次数', v: rows.length, u: '次' },
+          { k: '充入电量', v: fmt(rows.reduce((s, r) => s + (r.chargedEnergy || 0), 0), 1), u: 'kWh' },
+          { k: '最大功率', v: fmt(Math.max(0, ...rows.map((r) => r.maxChargingPower || 0)), 1), u: 'kW' }
+        ]);
+      } else {
+        const data = await api('/api/currentTrip', {});
+        rows = data && typeof data === 'object' ? [data] : [];
+        $('tripSummary').innerHTML = summaryBoxes([
+          { k: '当前里程', v: fmt(data && data.distanceKm, 1), u: 'km' },
+          { k: '当前电耗', v: fmt(data && data.electricNetKwh, 1), u: 'kWh' },
+          { k: '平均速度', v: fmt(data && data.averageSpeedKph, 0), u: 'km/h' }
+        ]);
+      }
+      renderTripChart(rows, tripKind);
+      renderTripList(rows, tripKind);
+    } catch (e) {
+      $('tripSummary').innerHTML = '';
+      $('tripList').innerHTML = '<div class="empty">读取失败：' + esc(e.message) + '</div>';
+      $('tripChartWrap').innerHTML = '';
+    }
+  }
+
+  // ---------- 视频 ----------
+  function fmtDay(day) {
+    return day && day.length === 8 ? `${day.slice(0, 4)}-${day.slice(4, 6)}-${day.slice(6, 8)}` : day;
+  }
+
+  function fmtDurSec(ms) {
+    if (!ms || ms <= 0) return '—';
+    const s = Math.round(ms / 1000);
+    return s >= 60 ? `${Math.floor(s / 60)} 分 ${s % 60} 秒` : `${s} 秒`;
+  }
+
+  async function loadVideoDirs() {
+    $('videoDays').innerHTML = '<div class="empty">加载目录中...</div>';
+    $('videoList').innerHTML = '';
+    videoItems = [];
+    try {
+      const data = await api('/api/videoDirs', { type: videoType, startTime: 0, endTime: 0 });
+      const days = Array.isArray(data) ? data.filter((d) => /^\d{8}$/.test(String(d))) : [];
+      if (!days.length) {
+        $('videoDays').innerHTML = '<div class="empty">暂无视频目录</div>';
+        $('videoCount').textContent = '';
+        return;
+      }
+      videoDay = days.includes(videoDay) ? videoDay : days[0];
+      $('videoDays').innerHTML = days.map((d) =>
+        `<button class="day-chip ${d === videoDay ? 'active' : ''}" data-day="${esc(d)}">${fmtDay(d)}</button>`).join('');
+      await loadVideoFiles();
+    } catch (e) {
+      $('videoDays').innerHTML = '<div class="empty">加载失败：' + esc(e.message) + '</div>';
+    }
+  }
+
+  async function loadVideoFiles() {
+    $('videoList').innerHTML = '<div class="empty">加载视频列表中...</div>';
+    $('videoCount').textContent = '';
+    try {
+      const data = await api('/api/videoFiles', { type: videoType, dir: videoDay });
+      videoItems = Array.isArray(data) ? data : [];
+      renderVideoList();
+    } catch (e) {
+      videoItems = [];
+      $('videoList').innerHTML = '<div class="empty">加载失败：' + esc(e.message) + '</div>';
+    }
+  }
+
+  function renderVideoList() {
+    $('videoCount').textContent = `(${videoItems.length})`;
+    if (!videoItems.length) {
+      $('videoList').innerHTML = '<div class="empty">该日期暂无视频</div>';
+      return;
+    }
+    $('videoList').innerHTML = videoItems.map((item, i) => {
+      const key = item.key || item.videoKey || '';
+      const cover = coverCache[key];
+      const thumb = cover ? `<img src="${cover}" alt="">` : '▶';
+      const storage = STORAGE_NAMES[item.storage] || '未知存储';
+      return `<div class="video-card" data-index="${i}" data-key="${esc(key)}">
+        <div class="video-thumb" id="thumb-${i}">${thumb}</div>
+        <div class="video-meta">
+          <div class="video-title">${fmtTime(item.startTime)}</div>
+          <div class="video-sub">时长 ${fmtDurSec((item.endTime || 0) - (item.startTime || 0))} · ${esc(storage)}</div>
+        </div>
+        <div class="video-play">▶</div>
+      </div>`;
+    }).join('');
+    fillCovers();
+  }
+
+  async function fillCovers() {
+    const limit = Math.min(videoItems.length, 8);
+    for (let i = 0; i < limit; i++) {
+      const item = videoItems[i];
+      const key = item.key || item.videoKey || '';
+      if (!key || coverCache[key] !== undefined) continue;
+      coverCache[key] = '';
+      try {
+        const info = await api('/api/videoInfo', { key });
+        const raw = info && info.cover;
+        if (raw) {
+          coverCache[key] = raw.startsWith('data:') ? raw : 'data:image/jpeg;base64,' + raw;
+          const el = $('thumb-' + i);
+          if (el) el.innerHTML = `<img src="${coverCache[key]}" alt="">`;
+        }
+      } catch (e) { /* 无封面时保持占位 */ }
+    }
+  }
+
+  function streamUrl(key, quality) {
+    return buildUrl('/api/videoStream', { key, quality });
+  }
+
+  function openPlayer(item) {
+    const key = item.key || item.videoKey || '';
+    currentVideo = item;
+    $('playerTitle').textContent = `${VIDEO_TYPES[videoType] || '视频'} · ${fmtTime(item.startTime)}`;
+    $('playerStatus').textContent = '';
+    $('playerMask').hidden = false;
+    setQuality('origin');
+  }
+
+  async function setQuality(quality) {
+    if (!currentVideo) return;
+    const key = currentVideo.key || currentVideo.videoKey || '';
+    const video = $('playerVideo');
+    const status = $('playerStatus');
+    $('qualityOrigin').classList.toggle('primary', quality === 'origin');
+    $('qualityStandard').classList.toggle('primary', quality === 'standard');
+
+    if (quality === 'standard') {
+      status.textContent = '正在检查预览画质...';
+      try {
+        let ready = false;
+        for (let attempt = 0; attempt < 6; attempt++) {
+          const r = await api('/api/videoPreview', { key, quality: 'standard' });
+          if (r && r.state === 'ready') { ready = true; break; }
+          if (r && r.state === 'error') throw new Error(r.message || '预览生成失败');
+          status.textContent = `预览生成中 ${r && r.progress !== undefined ? r.progress : ''}%...`;
+          await new Promise((res) => setTimeout(res, 1200));
+        }
+        if (!ready) { status.textContent = '预览尚未就绪，改用原画播放'; quality = 'origin'; }
+      } catch (e) {
+        status.textContent = '预览不可用，改用原画播放';
+        quality = 'origin';
+      }
+    }
+    const url = streamUrl(key, quality);
+    video.src = url;
+    video.load();
+    video.play().catch(() => {});
+  }
+
+  function closePlayer() {
+    const video = $('playerVideo');
+    video.pause();
+    video.removeAttribute('src');
+    video.load();
+    currentVideo = null;
+    $('playerMask').hidden = true;
+  }
+
+  // ---------- 定时器 ----------
+  function resetTimer() {
+    if (timer) { clearInterval(timer); timer = null; }
+    if (cfg.autoRefresh > 0) {
+      timer = setInterval(() => {
+        if (document.querySelector('.page.active').id === 'page-status') loadStatus();
+      }, cfg.autoRefresh * 1000);
+    }
+  }
+
+  // ---------- 事件绑定 ----------
+  const titles = { status: '车况', trips: '行程', video: '视频', settings: '设置' };
+  document.querySelectorAll('.tab').forEach((tab) => {
+    tab.addEventListener('click', () => {
+      const page = tab.dataset.page;
+      document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t === tab));
+      document.querySelectorAll('.page').forEach((p) => p.classList.toggle('active', p.id === 'page-' + page));
+      $('pageTitle').textContent = titles[page];
+      $('content').scrollTop = 0;
+      if (page === 'status') loadStatus();
+      if (page === 'trips') loadTrips();
+      if (page === 'video') loadVideoDirs();
+    });
+  });
+
+  $('refreshBtn').addEventListener('click', async () => {
+    const page = document.querySelector('.page.active').id;
+    if (page === 'page-trips') await loadTrips();
+    else if (page === 'page-video') await loadVideoDirs();
+    else await loadStatus();
+  });
+
+  $('tripTabs').addEventListener('click', (e) => {
+    const b = e.target.closest('button[data-kind]');
+    if (!b) return;
+    tripKind = b.dataset.kind;
+    $('tripTabs').querySelectorAll('button').forEach((x) => x.classList.toggle('active', x === b));
+    loadTrips();
+  });
+
+  $('videoTypeTabs').addEventListener('click', (e) => {
+    const b = e.target.closest('button[data-type]');
+    if (!b) return;
+    videoType = Number(b.dataset.type);
+    videoDay = '';
+    $('videoTypeTabs').querySelectorAll('button').forEach((x) => x.classList.toggle('active', x === b));
+    loadVideoDirs();
+  });
+  $('videoDays').addEventListener('click', (e) => {
+    const b = e.target.closest('button[data-day]');
+    if (!b) return;
+    videoDay = b.dataset.day;
+    $('videoDays').querySelectorAll('button').forEach((x) => x.classList.toggle('active', x === b));
+    loadVideoFiles();
+  });
+  $('videoList').addEventListener('click', (e) => {
+    const card = e.target.closest('.video-card');
+    if (!card) return;
+    const item = videoItems[Number(card.dataset.index)];
+    if (item) openPlayer(item);
+  });
+  $('playerClose').addEventListener('click', closePlayer);
+  $('playerMask').addEventListener('click', (e) => { if (e.target === $('playerMask')) closePlayer(); });
+  $('qualityOrigin').addEventListener('click', () => setQuality('origin'));
+  $('qualityStandard').addEventListener('click', () => setQuality('standard'));
+  $('copyStreamUrl').addEventListener('click', async () => {
+    if (!currentVideo) return;
+    const url = streamUrl(currentVideo.key || currentVideo.videoKey || '', 'origin');
+    try {
+      await navigator.clipboard.writeText(url);
+      toast('播放链接已复制（含 auth 参数）');
+    } catch (e) {
+      $('playerStatus').textContent = '复制失败，请手动复制：' + url;
+    }
+  });
+
+  $('accessProtocol').value = cfg.protocol || 'http';
+  $('carIp').value = cfg.ip;
+  $('carPort').value = cfg.port;
+  $('authCode').value = cfg.auth;
+  $('autoRefresh').value = String(cfg.autoRefresh);
+  $('saveCfgBtn').addEventListener('click', () => { saveCfg(); toast('配置已保存'); loadStatus(); });
+  $('testBtn').addEventListener('click', async () => {
+    saveCfg();
+    $('testStatus').textContent = '正在连接...';
+    try {
+      const r = await api('/api/getExpiry', {});
+      $('testStatus').textContent = `连接成功 · 迪加 ${r.versionName || '?'} (v${r.versionCode || '?'})`;
+      setConn(true, '已连接 · 迪加 ' + (r.versionName || '?'));
+      toast('连接成功');
+    } catch (e) {
+      $('testStatus').textContent = '连接失败：' + e.message;
+      setConn(false, '连接失败');
+      toast('连接失败：' + e.message);
+    }
+  });
+
+  updateConnText();
+  resetTimer();
+  if (cfg.ip) loadStatus();
+  else setConn(false, '等待配置车机 IP');
+})();

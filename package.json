@@ -1,0 +1,16 @@
+{
+  "name": "diplus-dashboard",
+  "version": "1.0.0",
+  "private": true,
+  "description": "迪加车辆数据看板 iOS App",
+  "scripts": {
+    "add:ios": "cap add ios",
+    "sync:ios": "cap sync ios",
+    "open:ios": "cap open ios"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^8.7.2",
+    "@capacitor/core": "^8.7.2",
+    "@capacitor/ios": "^8.7.2"
+  }
+}

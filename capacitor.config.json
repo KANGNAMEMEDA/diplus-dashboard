@@ -1,0 +1,8 @@
+{
+  "appId": "com.personal.diplusboard",
+  "appName": "迪加车辆看板",
+  "webDir": "www",
+  "ios": {
+    "contentInset": "automatic"
+  }
+}

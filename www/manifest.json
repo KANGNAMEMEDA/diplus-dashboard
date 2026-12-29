@@ -1,0 +1,10 @@
+{
+  "name": "迪加车辆看板",
+  "short_name": "迪加看板",
+  "description": "通过迪加本地 API 查看车辆实时状态、行程与充电记录",
+  "start_url": "index.html",
+  "display": "standalone",
+  "background_color": "#f2f2f7",
+  "theme_color": "#f2f2f7",
+  "icons": []
+}
