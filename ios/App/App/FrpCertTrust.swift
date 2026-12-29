@@ -19,19 +19,15 @@ enum FrpCertPinning {
         let tls = NWProtocolTLS.Options()
         let verifyQueue = DispatchQueue(label: "com.personal.diplus.tls.verify")
         sec_protocol_options_set_verify_block(tls.securityProtocolOptions,
-            { metadata, trustRef, complete in
-                var matched = false
+            { _, trustRef, complete in
+                let trust = sec_trust_copy_ref(trustRef).takeRetainedValue()
                 let expected = FrpCertPinning.expectedDER
-                sec_protocol_metadata_access_peer_certificate_chain(metadata) { cert in
-                    if !matched && (SecCertificateCopyData(cert) as Data) == expected {
+                var matched = false
+                for i in 0..<SecTrustGetCertificateCount(trust) {
+                    if let cert = SecTrustGetCertificateAtIndex(trust, i),
+                       (SecCertificateCopyData(cert) as Data) == expected {
                         matched = true
-                    }
-                }
-                if !matched {
-                    let trust = sec_trust_copy_ref(trustRef).takeRetainedValue()
-                    if let leaf = SecTrustGetCertificateAtIndex(trust, 0),
-                       (SecCertificateCopyData(leaf) as Data) == expected {
-                        matched = true
+                        break
                     }
                 }
                 complete(matched)
