@@ -277,7 +277,7 @@ class FrpCertTrustPlugin: CAPPlugin, CAPBridgedPlugin {
         CAPPluginMethod(#selector(getProxyPort(_:)), returnType: .promise)
     ]
 
-    @objc(getProxyPort)
+    @objc(getProxyPort:)
     func getProxyPort(_ call: CAPPluginCall) {
         call.resolve(["port": LocalProxyServer.shared.start()])
     }
