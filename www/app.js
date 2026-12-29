@@ -33,8 +33,21 @@
   const coverCache = {};
   let timer = null;
   let busy = false;
+  let proxyPort = 0;
 
   const $ = (id) => document.getElementById(id);
+
+  async function initProxy() {
+    try {
+      const plugin = window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.FrpCertTrust;
+      if (plugin && typeof plugin.getProxyPort === 'function') {
+        const r = await plugin.getProxyPort();
+        proxyPort = Number(r && r.port) || 0;
+      }
+    } catch (e) {
+      proxyPort = 0;
+    }
+  }
 
   function loadCfg() {
     try {
@@ -121,11 +134,19 @@
     return base + path + (qs ? '?' + qs : '');
   }
 
+  // 所有 App 内请求均走 127.0.0.1 原生代理，由原生层按证书指纹转发并绕开 WKWebView 的 TLS 校验
+  function requestUrl(path, params) {
+    const direct = buildUrl(path, params);
+    if (!direct || !proxyPort) return direct;
+    const sep = direct.includes('?') ? '&' : '?';
+    return `http://127.0.0.1:${proxyPort}${direct.slice(baseUrl().length)}` + sep + '__dst=' + encodeURIComponent(baseUrl());
+  }
+
   async function api(path, params) {
-    const url = buildUrl(path, params);
+    const url = requestUrl(path, params);
     if (!url) throw new Error('请先在「设置」填写访问地址');
     const ctrl = new AbortController();
-    const tid = setTimeout(() => ctrl.abort(), 8000);
+    const tid = setTimeout(() => ctrl.abort(), 15000);
     try {
       const res = await fetch(url, { signal: ctrl.signal, cache: 'no-store', headers: { 'Accept': 'application/json' } });
       if (!res.ok) throw new Error('HTTP ' + res.status);
@@ -445,8 +466,8 @@
     }
   }
 
-  function streamUrl(key, quality) {
-    return buildUrl('/api/videoStream', { key, quality });
+  function streamUrl(key, quality, direct) {
+    return direct ? buildUrl('/api/videoStream', { key, quality }) : requestUrl('/api/videoStream', { key, quality });
   }
 
   function openPlayer(item) {
@@ -565,10 +586,10 @@
   $('qualityStandard').addEventListener('click', () => setQuality('standard'));
   $('copyStreamUrl').addEventListener('click', async () => {
     if (!currentVideo) return;
-    const url = streamUrl(currentVideo.key || currentVideo.videoKey || '', 'origin');
+    const url = streamUrl(currentVideo.key || currentVideo.videoKey || '', 'origin', true);
     try {
       await navigator.clipboard.writeText(url);
-      toast('播放链接已复制（含 auth 参数）');
+      toast('直连播放链接已复制（含 auth 参数，可在 Safari 打开）');
     } catch (e) {
       $('playerStatus').textContent = '复制失败，请手动复制：' + url;
     }
@@ -585,7 +606,8 @@
     $('testStatus').textContent = '正在连接...';
     try {
       const r = await api('/api/getExpiry', {});
-      $('testStatus').textContent = `连接成功 · 迪加 ${r.versionName || '?'} (v${r.versionCode || '?'})`;
+      $('testStatus').textContent = `连接成功 · 迪加 ${r.versionName || '?'} (v${r.versionCode || '?'})` +
+        (proxyPort ? ` · 本地代理 ${proxyPort}` : '');
       setConn(true, '已连接 · 迪加 ' + (r.versionName || '?'));
       toast('连接成功');
     } catch (e) {
@@ -595,8 +617,10 @@
     }
   });
 
-  updateConnText();
-  resetTimer();
-  if (cfg.ip) loadStatus();
-  else setConn(false, '等待配置车机 IP');
+  initProxy().finally(() => {
+    updateConnText();
+    resetTimer();
+    if (cfg.ip) loadStatus();
+    else setConn(false, '等待配置访问地址');
+  });
 })();
