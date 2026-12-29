@@ -56,7 +56,7 @@ jobs:
       - name: Allow local HTTP in Info.plist
         run: |
           python3 - <<'PY'
-          import plistlib
+          import json, plistlib
           p = 'ios/App/App/Info.plist'
           with open(p, 'rb') as f:
               d = plistlib.load(f)
@@ -65,9 +65,16 @@ jobs:
               'NSAllowsLocalNetworking': True
           }
           d['NSLocalNetworkUsageDescription'] = '需要访问车机本地网络以读取车辆数据'
+          d['UIStatusBarStyle'] = 'UIStatusBarStyleDarkContent'
           with open(p, 'wb') as f:
               plistlib.dump(d, f)
-          print('ATS configured for car head unit HTTP')
+          p2 = 'ios/App/App/capacitor.config.json'
+          with open(p2, 'r', encoding='utf-8') as f:
+              c = json.load(f)
+          c.setdefault('ios', {})['contentInset'] = 'never'
+          with open(p2, 'w', encoding='utf-8') as f:
+              json.dump(c, f, indent=2, ensure_ascii=False)
+          print('ATS + fullscreen configured')
           PY
 
       - name: Archive unsigned app

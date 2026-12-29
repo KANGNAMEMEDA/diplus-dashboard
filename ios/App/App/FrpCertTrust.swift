@@ -350,6 +350,12 @@ class FrpCertTrustPlugin: CAPPlugin, CAPBridgedPlugin {
 
 class ViewController: CAPBridgeViewController {
     override func capacitorDidLoad() {
+        // 让 WebView 铺满全屏，背景色与前端 --bg (#f2f2f7) 一致，避免留白
+        let bg = UIColor(red: 242/255, green: 242/255, blue: 247/255, alpha: 1)
+        webView?.backgroundColor = bg
+        webView?.scrollView.backgroundColor = bg
+        webView?.scrollView.contentInsetAdjustmentBehavior = .never
+        view.backgroundColor = bg
         _ = LocalProxyServer.shared.start()
         bridge?.registerPluginInstance(FrpCertTrustPlugin())
     }

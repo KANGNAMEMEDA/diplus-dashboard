@@ -266,9 +266,17 @@
     return items.map((b) => `<div class="summary-box"><div class="k">${esc(b.k)}</div><div class="v">${esc(b.v)}<span class="u">${esc(b.u || '')}</span></div></div>`).join('');
   }
 
+  function recordTime(r, kind) {
+    if (kind === 'trips') return r.startWallMs || r.endWallMs || 0;
+    if (kind === 'charging') return r.plugInWallMs || r.firstChargeWallMs || r.startWallMs || 0;
+    return 0;
+  }
+
   function renderTripList(rows, kind) {
     if (!rows.length) { $('tripList').innerHTML = '<div class="empty">暂无记录</div>'; return; }
-    const html = rows.slice().reverse().map((r) => {
+    // 接口按时间降序返回（最新在前），这里显式按时间再排一次，确保最新记录始终排在最上方
+    const sorted = rows.slice().sort((a, b) => recordTime(b, kind) - recordTime(a, kind));
+    const html = sorted.map((r) => {
       if (kind === 'trips') {
         return `<div class="row">
           <div class="row-left">
@@ -475,10 +483,9 @@
   }
 
   function openPlayer(item) {
-    const key = item.key || item.videoKey || '';
     currentVideo = item;
     $('playerTitle').textContent = `${VIDEO_TYPES[videoType] || '视频'} · ${fmtTime(item.startTime)}`;
-    $('playerStatus').textContent = '';
+    $('playerStatus').textContent = '正在加载视频...';
     $('playerMask').hidden = false;
     setQuality('origin');
   }
@@ -490,6 +497,7 @@
     const status = $('playerStatus');
     $('qualityOrigin').classList.toggle('primary', quality === 'origin');
     $('qualityStandard').classList.toggle('primary', quality === 'standard');
+    status.textContent = '正在加载视频...';
 
     if (quality === 'standard') {
       status.textContent = '正在检查预览画质...';
@@ -509,14 +517,23 @@
       }
     }
     const url = streamUrl(key, quality);
+    video.onerror = () => {
+      const code = video.error ? video.error.code : '?';
+      status.textContent = '视频加载失败（错误码 ' + code + '），可点「复制链接」在 Safari 打开';
+    };
+    video.onloadeddata = () => { status.textContent = ''; };
     video.src = url;
     video.load();
-    video.play().catch(() => {});
+    video.play().catch(() => {
+      if (status.textContent === '正在加载视频...') status.textContent = '点视频播放键开始播放';
+    });
   }
 
   function closePlayer() {
     const video = $('playerVideo');
     video.pause();
+    video.onerror = null;
+    video.onloadeddata = null;
     video.removeAttribute('src');
     video.load();
     currentVideo = null;
