@@ -30,6 +30,28 @@ jobs:
       - name: Sync web assets
         run: npx cap sync ios
 
+      # 生成纯色占位图标与启动图，避免仓库未包含二进制 PNG 时 Xcode 打包报错
+      - name: Ensure asset PNGs
+        run: |
+          python3 - <<'PY'
+          import os, struct, zlib
+          def png(path, w, h, rgba):
+              def chunk(t, d):
+                  return struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d) & 0xffffffff)
+              raw = (b'\x00' + bytes(rgba) * w) * h
+              data = b'\x89PNG\r\n\x1a\n'
+              data += chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 6, 0, 0, 0))
+              data += chunk(b'IDAT', zlib.compress(raw, 9))
+              data += chunk(b'IEND', b'')
+              os.makedirs(os.path.dirname(path), exist_ok=True)
+              with open(path, 'wb') as f:
+                  f.write(data)
+          png('ios/App/App/Assets.xcassets/AppIcon.appiconset/AppIcon-512@2x.png', 1024, 1024, (0, 122, 255, 255))
+          for name in ['splash-2732x2732-1.png', 'splash-2732x2732-2.png', 'splash-2732x2732.png']:
+              png('ios/App/App/Assets.xcassets/Splash.imageset/' + name, 2732, 2732, (255, 255, 255, 255))
+          print('Asset PNGs ready')
+          PY
+
       # 允许 App 通过 HTTP 访问樱花 FRP 映射地址或车机本地端口，否则 iOS ATS 会拦截
       - name: Allow local HTTP in Info.plist
         run: |
@@ -50,7 +72,12 @@ jobs:
 
       - name: Archive unsigned app
         run: |
-          xcodebuild -workspace ios/App/App.xcworkspace \
+          if [ -d "ios/App/App.xcworkspace" ]; then
+            PROJECT_ARGS="-workspace ios/App/App.xcworkspace"
+          else
+            PROJECT_ARGS="-project ios/App/App.xcodeproj"
+          fi
+          xcodebuild $PROJECT_ARGS \
             -scheme App \
             -configuration Release \
             -destination 'generic/platform=iOS' \
