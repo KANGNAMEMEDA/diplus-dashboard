@@ -149,7 +149,11 @@
     const tid = setTimeout(() => ctrl.abort(), 15000);
     try {
       const res = await fetch(url, { signal: ctrl.signal, cache: 'no-store', headers: { 'Accept': 'application/json' } });
-      if (!res.ok) throw new Error('HTTP ' + res.status);
+      if (!res.ok) {
+        let detail = '';
+        try { detail = (await res.text()).trim(); } catch (e) {}
+        throw new Error('HTTP ' + res.status + (detail ? ' · ' + detail.slice(0, 180) : ''));
+      }
       const text = await res.text();
       try { return JSON.parse(text); } catch (e) { throw new Error('返回非 JSON'); }
     } finally {

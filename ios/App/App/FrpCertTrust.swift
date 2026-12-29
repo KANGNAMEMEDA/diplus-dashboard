@@ -2,6 +2,7 @@ import Foundation
 import Darwin
 import Capacitor
 import Security
+import CryptoKit
 
 /// 精确证书指纹白名单：只信任 frp-act.com 的这张自签证书，其它域名一律拒绝。
 enum FrpCertPinning {
@@ -12,24 +13,55 @@ enum FrpCertPinning {
     static let trustedCertDER = "MIIDODCCAiCgAwIBAgIELkfxwjANBgkqhkiG9w0BAQsFADBQMQswCQYDVQQGEwJDTjEtMCsGA1UEAxMkU2FrdXJhRnJwIEF1dG9tYXRpYyBUTFMgc24uNzc2NDY2ODgyMRIwEAYDVQQFEwk3NzY0NjY4ODIwHhcNMjYwNjEyMTUyMDI1WhcNMjcwNjEyMTUyMDI1WjBQMQswCQYDVQQGEwJDTjEtMCsGA1UEAxMkU2FrdXJhRnJwIEF1dG9tYXRpYyBUTFMgc24uNzc2NDY2ODgyMRIwEAYDVQQFEwk3NzY0NjY4ODIwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQC+nSCZVUnw0t/AGK8qgP4VipP3Jvv3AsA/L/H6fNZq6uxYXAWnHhEbpsKlKaDPbv5yzz6nZngfbHlUv54dTE6n1Irfbvbe3Md/K0FEkfyAVQ25HyzE14/OLDyn/I0eY5aVHS/PPCnWYJmgfzcYoQ3UA0EDbixXzkCBCImJmoEqVJtKFs0koRE/M2CKKjElhCGfTqZvJiUYmKP4X0CUAAKdyvelkTkHcMHf6q9NPyn/Z3B/Colmnhgf5gJJTecrfx+iTUJdJ862lUH+Cgm9jIiS9KBsqYtx95hWV+Ri7NDIHwtwh5pR/XvEvYsbkImwhbKk/kqrACMqAhwgdu6G+iQVAgMBAAGjGjAYMBYGA1UdEQQPMA2CC2ZycC1hY3QuY29tMA0GCSqGSIb3DQEBCwUAA4IBAQA4wtb4b04oUjrP93qggobP5uucjsUHSeJQSyi5qw5VA/MtRj0r6Qu0qQwpBj9o8r21986U5GpwlmWNmNNcVS5mnfWTi40ub5J/FScoeR2nZwF8UCoPhurcLYJwFVaNm5cQmiLdASz0VKR9pDlpqiTf+5pEKJJVT6ELIrcDd6+YkYc0roVb2DmcoILZKW3CXvlZaG+XnOEAb2ws7TwBvVAaxbItTFoYJpNI+XnBK/huUC5tdB0y6VE3bXP+KsXAnKfZUFrrEATzkBLFaFe4GTcHu62hUsgZqCiAuJXyJK8rrvQeyGi6UtcNB1DsBXoTc7OCkr6TQ3VUZnHEOP5LylFW"
 
     static func accept(_ challenge: URLAuthenticationChallenge,
-                       completionHandler completion: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) -> Bool {
-        guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
-              let trust = challenge.protectionSpace.serverTrust,
-              challenge.protectionSpace.host == trustedHost,
-              challenge.previousFailureCount == 0,
-              let leaf = SecTrustGetCertificateAtIndex(trust, 0),
-              let expectedDER = Data(base64Encoded: trustedCertDER),
-              SecCertificateCopyData(leaf) as Data == expectedDER else {
+                       completionHandler completion: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void,
+                       onReject: ((String) -> Void)? = nil,
+                       onNote: ((String) -> Void)? = nil) -> Bool {
+        let space = challenge.protectionSpace
+        guard space.authenticationMethod == NSURLAuthenticationMethodServerTrust else {
+            onReject?("authMethod=\(space.authenticationMethod)")
+            return false
+        }
+        guard let trust = space.serverTrust else {
+            onReject?("no serverTrust")
+            return false
+        }
+        guard space.host == trustedHost else {
+            onReject?("host=\(space.host) not allowed")
+            return false
+        }
+        guard challenge.previousFailureCount == 0 else {
+            onReject?("previousFailureCount=\(challenge.previousFailureCount)")
+            return false
+        }
+        guard let leaf = SecTrustGetCertificateAtIndex(trust, 0),
+              let expectedDER = Data(base64Encoded: trustedCertDER) else {
+            onReject?("no leaf certificate")
+            return false
+        }
+        let actualDER = SecCertificateCopyData(leaf) as Data
+        guard actualDER == expectedDER else {
+            onReject?("cert DER mismatch, sha256=\(SHA256.hash(data: actualDER).map { String(format: "%02x", $0) }.joined())")
             return false
         }
 
+        // 指纹已逐字节匹配，证书身份已确认；设为唯一信任锚点并附加例外以兼容 iOS 18.4+ 收紧策略
         SecTrustSetAnchorCertificates(trust, [leaf] as CFArray)
         SecTrustSetAnchorCertificatesOnly(trust, true)
 
         var evalError: CFError?
-        if !SecTrustEvaluateWithError(trust, &evalError),
-           let exceptions = SecTrustCopyExceptions(trust) {
-            SecTrustSetExceptions(trust, exceptions)
+        if !SecTrustEvaluateWithError(trust, &evalError) {
+            let reason = evalError.map { CFErrorCopyDescription($0) as String? } ?? nil
+            onNote?("eval failed: \(reason ?? "unknown"), retry with exceptions")
+            if let exceptions = SecTrustCopyExceptions(trust) {
+                SecTrustSetExceptions(trust, exceptions)
+                var retryError: CFError?
+                if !SecTrustEvaluateWithError(trust, &retryError) {
+                    let retryReason = retryError.map { CFErrorCopyDescription($0) as String? } ?? nil
+                    onNote?("eval after exceptions failed: \(retryReason ?? "unknown")")
+                }
+            } else {
+                onNote?("SecTrustCopyExceptions returned nil")
+            }
         }
 
         completion(.useCredential, URLCredential(trust: trust))
@@ -42,6 +74,7 @@ private final class ProxyConnection: NSObject, URLSessionDelegate, URLSessionDat
     private let clientFD: Int32
     private var session: URLSession?
     private var wroteHeader = false
+    private var tlsNote = ""
     private var onFinish: ((ProxyConnection) -> Void)?
 
     init(clientFD: Int32, onFinish: @escaping (ProxyConnection) -> Void) {
@@ -116,7 +149,9 @@ private final class ProxyConnection: NSObject, URLSessionDelegate, URLSessionDat
 
     func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
                     completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
-        if FrpCertPinning.accept(challenge, completionHandler: completionHandler) {
+        if FrpCertPinning.accept(challenge, completionHandler: completionHandler,
+                                 onReject: { [weak self] in self?.tlsNote = "TLS pin rejected: " + $0 },
+                                 onNote: { [weak self] in self?.tlsNote = $0 }) {
             return
         }
         completionHandler(.rejectProtectionSpace, nil)
@@ -153,8 +188,13 @@ private final class ProxyConnection: NSObject, URLSessionDelegate, URLSessionDat
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         if !wroteHeader {
+            let nsErr = error as NSError?
             let msg = error?.localizedDescription ?? "Upstream error"
-            let body = "Proxy error: \(msg)".data(using: .utf8) ?? Data()
+            let code = nsErr?.code ?? 0
+            let domain = nsErr?.domain ?? "NSURLErrorDomain"
+            var detail = "Proxy error: \(msg) [\(domain) \(code)]"
+            if !tlsNote.isEmpty { detail += " | \(tlsNote)" }
+            let body = detail.data(using: .utf8) ?? Data()
             ProxyIO.writeAll(clientFD, "HTTP/1.1 502 Bad Gateway\r\n" +
                 "Content-Type: text/plain; charset=utf-8\r\n" +
                 "Access-Control-Allow-Origin: *\r\n" +
