@@ -197,19 +197,30 @@
     try {
       const results = await Promise.allSettled([
         ...METRICS.map((m) => getVal(m.api || m.name, false)),
-        ...STATE_PARAMS.map((n) => getVal(n, true))
+        ...STATE_PARAMS.map((n) => getVal(n, true)),
+        getVal('动力电池总电压', false),
+        getVal('动力电池总电流', false),
+        api('/api/chargingSessions', { limit: 1 }).catch(() => null)
       ]);
+      const sessionResult = results.pop();
+      const chargeSessions = sessionResult && sessionResult.status === 'fulfilled' && Array.isArray(sessionResult.value) ? sessionResult.value : [];
       const vals = results.map((r) => r.status === 'fulfilled' ? r.value : null);
       const okCount = vals.filter((v) => v !== null && v !== undefined).length;
       const meta = await api('/api/getExpiry', {}).catch(() => null);
 
       const mvals = vals.slice(0, METRICS.length);
-      const svals = vals.slice(METRICS.length);
+      const svals = vals.slice(METRICS.length, METRICS.length + STATE_PARAMS.length);
+      const powerOffset = METRICS.length + STATE_PARAMS.length;
+      const voltageRaw = vals[powerOffset], currentRaw = vals[powerOffset + 1];
+      const validNumber = (v) => v !== null && v !== undefined && v !== '' && Number.isFinite(Number(v));
+      // 本车实测负电流为充入，正电流为放电；统一为电池侧充电功率，不以放电绝对值冒充充电。
+      mvals[5] = validNumber(voltageRaw) && Number(voltageRaw) > 0 && validNumber(currentRaw)
+        ? Math.max(0, -Number(voltageRaw) * Number(currentRaw) / 1000) : null;
 
       if (okCount === 0) {
         setConn(false, '读取失败，请检查 FRP 隧道与访问地址');
       } else {
-        setConn(true, `已连接 · ${okCount}/${METRICS.length + STATE_PARAMS.length} 项可读` +
+        setConn(true, `已连接 · ${okCount}/${METRICS.length + STATE_PARAMS.length + 2} 项可读` +
           (meta && meta.versionName ? ' · 迪加 ' + meta.versionName : ''));
       }
 
@@ -223,6 +234,23 @@
       const chargingNow = ['charging', '充电中', '正在充电', '充电'].includes(chargeState) || (Number.isFinite(chargePower) && chargePower > 0);
       $('overviewChargingPower').hidden = !chargingNow;
       $('overviewChargingPower').textContent = chargingNow ? `充电中 · ${display(mvals[5], 2)} kW` : '';
+      const eta = $('overviewChargeEta');
+      eta.hidden = !chargingNow;
+      eta.textContent = '';
+      if (chargingNow) {
+        const session = chargeSessions[0];
+        const capacity = Number(session && session.estimatedUsableCapacityKwh);
+        const soc = Number(mvals[0]);
+        const recent = session && Number(session.lastChargeWallMs) > Date.now() - 10 * 60 * 1000;
+        const confidence = session && ['MEDIUM', 'HIGH'].includes(session.capacityConfidence);
+        if (recent && confidence && capacity > 0 && validNumber(mvals[0]) && soc >= 0 && soc <= 100 && chargePower > 0.1) {
+          const minutes = Math.ceil(capacity * (100 - soc) / 100 / chargePower * 60);
+          eta.textContent = soc >= 100 ? '电量已达100%' : `充至100%约需 ${Math.floor(minutes / 60) ? Math.floor(minutes / 60) + '小时' : ''}${minutes % 60}分钟`;
+        } else {
+          eta.textContent = '剩余时间暂无法估算';
+        }
+        eta.title = '按本次充电容量估计、电量及瞬时电池侧功率推算；未计入末段降功率、均衡及功率波动，不是车端承诺时间。目标暂按100%。';
+      }
       $('overviewRange').textContent = '电续航 ' + display(mvals[1]) + ' km';
       $('overviewFuel').textContent = display(mvals[8]) + ' %';
       $('overviewFuelRange').textContent = '油续航 ' + display(mvals[9]) + ' km';
@@ -261,7 +289,7 @@
       const v = raw !== null && raw !== undefined && m.scale ? Number(raw) * m.scale : raw;
       const show = v !== null && v !== undefined && !isNaN(v) ? fmt(v, m.scale ? 2 : (Number(v) >= 100 ? 0 : 1)) : '--';
       return `<div class="card metric-card">
-        <div class="metric-label"><span class="metric-dot" style="background:${m.color}"></span>${esc(m.name)}</div>
+        <div class="metric-label"><span class="metric-dot" style="background:${m.color}"></span>${esc(m.name === '充电功率' ? '电池侧充电功率' : m.name)}</div>
         <div class="metric-value">${show}${m.unit ? `<span class="metric-unit">${esc(m.unit)}</span>` : ''}</div>
       </div>`;
     }).join('');
@@ -292,8 +320,14 @@
     return min >= 60 ? `${Math.floor(min / 60)}小时${min % 60}分` : `${min}分钟`;
   }
 
+  function costText(amount, key) {
+    const raw = localStorage.getItem('diplus_price_' + key);
+    if (raw === null || raw === '' || !Number.isFinite(Number(raw)) || Number(raw) < 0) return '未设置单价';
+    const value = Number(amount) * Number(raw);
+    return Number.isFinite(value) ?  value.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + ' 元' : '费用暂无数据';
+  }
   function summaryBoxes(items) {
-    return items.map((b) => `<div class="summary-box"><div class="k">${esc(b.k)}</div><div class="v">${esc(b.v)}<span class="u">${esc(b.u || '')}</span></div></div>`).join('');
+    return items.map((b) => `<div class="summary-box"><div class="k">${esc(b.k)}</div><div class="v">${esc(b.v)}<span class="u">${esc(b.u || '')}</span></div>${b.detail ? `<div style="font-size:11px;color:var(--text-2);margin-top:8px;line-height:1.7;overflow-wrap:anywhere">${esc(b.detail)}</div>` : ''}${b.cost ? `<div style="font-size:12px;color:var(--text-2);margin-top:8px">${esc(b.cost)}</div>` : ''}</div>`).join('');
   }
 
   function recordTime(r, kind) {
@@ -308,12 +342,18 @@
     const sorted = rows.slice().sort((a, b) => recordTime(b, kind) - recordTime(a, kind));
     const html = sorted.map((r) => {
       if (kind === 'trips') {
-        return `<div class="row">
+        return `<div class="row trip-detail-card">
           <div class="row-left">
-            <div class="row-title">${fmtTime(r.startWallMs)}</div>
-            <div class="row-sub">平均 ${fmt(r.averageSpeedKph, 0)} km/h · ${fmtDur(r.totalDurationMs)} · SOC ${fmt(r.socStart, 0)}%→${fmt(r.socEnd, 0)}%</div>
+            <div class="row-title trip-record-title"><span>${fmtTime(r.startWallMs)} → ${r.endWallMs ? (new Date(Number(r.startWallMs)).toDateString() === new Date(Number(r.endWallMs)).toDateString() ? fmtTime(r.endWallMs).slice(-5) : fmtTime(r.endWallMs)) : '未结束'}</span><strong class="trip-record-distance">${fmt(r.distanceKm, 1)} km</strong></div>
+            <div class="row-sub trip-record-sub">平均 ${fmt(r.averageSpeedKph, 0)} km/h · ${fmtDur(r.totalDurationMs)} · SOC ${fmt(r.socStart, 0)}%→${fmt(r.socEnd, 0)}% · 油量 ${fmt(r.fuelPercentStart, 0)}%→${fmt(r.fuelPercentEnd, 0)}%</div>
           </div>
-          <div class="row-right"><div class="row-value">${fmt(r.distanceKm, 1)} km</div><div class="row-sub">${fmt(r.electricNetKwh, 1)} kWh</div></div>
+          <div class="row-right trip-record-energy"><div class="trip-record-cost">${esc((() => {
+            const ep = localStorage.getItem('diplus_price_electric'), fp = localStorage.getItem('diplus_price_fuel');
+            const valid = (v) => v !== null && v !== '' && Number.isFinite(Number(v)) && Number(v) >= 0;
+            if (!valid(ep) || !valid(fp)) return '费用：未设置单价';
+            const total = (Number(r.electricNetKwh) || 0) * Number(ep) + (Number(r.fuelDelta) || 0) * Number(fp);
+            return  total.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + ' 元';
+          })())}</div><div class="row-sub trip-energy-detail">${fmt(r.electricNetKwh, 1)} kWh</div><div class="row-sub trip-energy-detail">${fmt(r.fuelDelta, 2)} L</div></div>
         </div>`;
       }
       if (kind === 'charging') {
@@ -352,26 +392,52 @@
       const day = new Date(cutoff);
       day.setDate(cutoff.getDate() + i);
       const date = localDay(day);
-      return { date, value: byDay[date] || 0, recorded: Object.prototype.hasOwnProperty.call(byDay, date) };
+      const dailyRows = rows.filter((r) => {
+        const ms = recordTime(r, kind);
+        return ms && localDay(new Date(Number(ms))) === date;
+      });
+      const ep = localStorage.getItem('diplus_price_electric'), fp = localStorage.getItem('diplus_price_fuel');
+      const valid = (v) => v !== null && v !== '' && Number.isFinite(Number(v)) && Number(v) >= 0;
+      const cost = valid(ep) && (kind !== 'trips' || valid(fp)) ? dailyRows.reduce((sum, r) => sum + (Number(kind === 'trips' ? r.electricNetKwh : r.chargedEnergy) || 0) * Number(ep) + (kind === 'trips' ? (Number(r.fuelDelta) || 0) * Number(fp) : 0), 0) : null;
+      return { date, value: byDay[date] || 0, recorded: Object.prototype.hasOwnProperty.call(byDay, date), cost };
     });
     const unit = kind === 'trips' ? 'km' : 'kWh';
     const total = series.reduce((s, x) => s + x.value, 0);
     $('tripChartTitle').textContent = kind === 'trips' ? '近 30 天里程' : '近 30 天充电量';
     $('tripChartSub').textContent = `${minDay.slice(5)} 至 ${maxDay.slice(5)} · ${Object.keys(byDay).length} 天有记录 · 左右滑动查看每天`;
-    $('tripChartTotal').textContent = `${fmt(total, 1)} ${unit}`;
+    const chartRows = rows.filter((r) => {
+      const time = recordTime(r, kind);
+      if (!time) return false;
+      const day = localDay(new Date(Number(time)));
+      return day >= minDay && day <= maxDay;
+    });
+    const price = (key) => {
+      const raw = localStorage.getItem('diplus_price_' + key);
+      return raw !== null && raw !== '' && Number.isFinite(Number(raw)) && Number(raw) >= 0 ? Number(raw) : null;
+    };
+    const electricPrice = price('electric'), fuelPrice = price('fuel');
+    let totalCost = null;
+    if (kind === 'trips' && electricPrice !== null && fuelPrice !== null) {
+      totalCost = chartRows.reduce((sum, r) => sum + (Number(r.electricNetKwh) || 0) * electricPrice + (Number(r.fuelDelta) || 0) * fuelPrice, 0);
+    } else if (kind !== 'trips' && electricPrice !== null) {
+      totalCost = total * electricPrice;
+    }
+    const money = totalCost === null ? '请先设置单价' : `${totalCost.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} 元`;
+    $('tripChartTotal').innerHTML = `<span>${fmt(total, 1)} ${unit}</span><span class="chart-cost" title="与本图日期范围一致，按当前单价估算">总费用 <b>${esc(money)}</b></span>`;
     const color = kind === 'trips' ? '#007aff' : '#34c759';
-    const W = 30 * 58 + 52, H = 240, left = 44, bottom = 186;
+    const dayWidth = 68;
+    const W = 30 * dayWidth + 52, H = 240, left = 44, bottom = 186;
     const peak = Math.max(1, ...series.map((r) => r.value));
     const topValue = Math.ceil(peak * 1.18 * 10) / 10;
-    const x = (i) => left + 29 + i * 58;
+    const x = (i) => left + dayWidth / 2 + i * dayWidth;
     const y = (v) => bottom - v / topValue * 146;
     const grid = Array.from({ length: 5 }, (_, i) => {
       const value = topValue * i / 4, yy = y(value);
       return `<line x1="${left}" y1="${yy}" x2="${W}" y2="${yy}" stroke="currentColor" stroke-opacity="0.1"/><text x="${left - 6}" y="${yy + 4}" text-anchor="end" font-size="10" fill="currentColor">${fmt(value, 1)}</text>`;
     }).join('');
     const line = series.map((r, i) => `${i ? 'L' : 'M'}${x(i)},${y(r.value)}`).join(' ');
-    const marks = series.map((r, i) => `<g><title>${r.date}: ${r.recorded ? fmt(r.value, 1) + ' ' + unit : '无记录'}</title><rect x="${x(i) - 13}" y="${y(r.value)}" width="26" height="${Math.max(0, bottom - y(r.value))}" rx="4" fill="${color}" opacity="0.14"/><circle cx="${x(i)}" cy="${y(r.value)}" r="3.5" fill="${color}"/><text x="${x(i)}" y="${y(r.value) - 10}" text-anchor="middle" font-size="11" font-weight="600" fill="currentColor">${r.recorded ? fmt(r.value, 1) : '—'}</text><text x="${x(i)}" y="210" text-anchor="middle" font-size="11" fill="currentColor">${r.date.slice(5).replace('-', '/')}</text><text x="${x(i)}" y="228" text-anchor="middle" font-size="10" fill="currentColor" opacity="0.55">${r.recorded ? unit : '无记录'}</text></g>`).join('');
-    $('tripChartWrap').innerHTML = `<div style="overflow-x:auto;-webkit-overflow-scrolling:touch" tabindex="0" aria-label="近30天每日数据，可左右滚动"><svg style="display:block;width:${W}px;max-width:none;height:${H}px" viewBox="0 0 ${W} ${H}" role="img" aria-label="每日${kind === 'trips' ? '里程' : '充电量'}，单位${unit}">${grid}<path d="${line}" fill="none" stroke="${color}" stroke-width="2" stroke-linejoin="round"/>${marks}</svg></div><div style="font-size:12px;color:var(--text-3);padding-top:8px">每天合计 · — 表示当前返回记录中无该日数据（不等同实际为零）</div>`;
+    const marks = series.map((r, i) => `<g><title>${r.date}: ${r.recorded ? fmt(r.value, 1) + ' ' + unit : '无记录'}</title><rect x="${x(i) - 13}" y="${y(r.value)}" width="26" height="${Math.max(0, bottom - y(r.value))}" rx="4" fill="${color}" opacity="0.14"/><circle cx="${x(i)}" cy="${y(r.value)}" r="3.5" fill="${color}"/><text x="${x(i)}" y="${y(r.value) - 10}" text-anchor="middle" font-size="11" font-weight="600" fill="currentColor">${r.recorded ? fmt(r.value, 1) + ' ' + unit : '—'}</text><text x="${x(i)}" y="${y(r.value) - 27}" text-anchor="middle" font-size="10" fill="currentColor" opacity="0.7">${r.recorded ? (r.cost === null ? '未设单价' : r.cost.toFixed(2) + ' 元') : ''}</text><text x="${x(i)}" y="210" text-anchor="middle" font-size="11" fill="currentColor">${r.date.slice(5).replace('-', '/')}</text><text x="${x(i)}" y="228" text-anchor="middle" font-size="10" fill="currentColor" opacity="0.55">${r.recorded ? '' : '无记录'}</text></g>`).join('');
+    $('tripChartWrap').innerHTML = `<div style="overflow-x:auto;-webkit-overflow-scrolling:touch" tabindex="0" aria-label="近30天每日数据，可左右滚动"><svg class="daily-data-chart" style="display:block;width:${W}px;max-width:none;height:${H}px" viewBox="0 0 ${W} ${H}" role="img" aria-label="每日${kind === 'trips' ? '里程' : '充电量'}，单位${unit}">${grid}<path d="${line}" fill="none" stroke="${color}" stroke-width="2" stroke-linejoin="round"/>${marks}</svg></div><div style="font-size:12px;color:var(--text-3);padding-top:8px">每天合计 · — 表示当前返回记录中无该日数据（不等同实际为零）</div>`;
     const scroll = $('tripChartWrap').firstElementChild;
     scroll.scrollLeft = scroll.scrollWidth;
   }
@@ -426,9 +492,16 @@
         });
         $('tripSummary').innerHTML = summaryBoxes([
           { k: '行程数', v: rows.length, u: '次' },
-          { k: '总里程', v: fmt(rows.reduce((s, r) => s + (r.distanceKm || 0), 0), 1), u: 'km' },
-          { k: '净电耗', v: fmt(rows.reduce((s, r) => s + (r.electricNetKwh || 0), 0), 1), u: 'kWh' },
-          { k: '油耗', v: fmt(rows.reduce((s, r) => s + (r.fuelDelta || 0), 0), 2), u: 'L' }
+          { k: '总里程', v: fmt(rows.reduce((s, r) => s + (Number(r.distanceKm) || 0), 0), 1), u: 'km', cost: (() => {
+            const ep = localStorage.getItem('diplus_price_electric');
+            const fp = localStorage.getItem('diplus_price_fuel');
+            const valid = (v) => v !== null && v !== '' && Number.isFinite(Number(v)) && Number(v) >= 0;
+            if (!valid(ep) || !valid(fp)) return '总费用：请先设置电价和油价';
+            const amount = rows.reduce((sum, r) => sum + (Number(r.electricNetKwh) || 0) * Number(ep) + (Number(r.fuelDelta) || 0) * Number(fp), 0);
+            return '总费用 ' + amount.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + ' 元';
+          })() },
+          { k: '净电耗', v: fmt(rows.reduce((s, r) => s + (Number(r.electricNetKwh) || 0), 0), 1), u: 'kWh', cost: costText(rows.reduce((s, r) => s + (Number(r.electricNetKwh) || 0), 0), 'electric') },
+          { k: '油耗', v: fmt(rows.reduce((s, r) => s + (Number(r.fuelDelta) || 0), 0), 2), u: 'L', cost: costText(rows.reduce((s, r) => s + (Number(r.fuelDelta) || 0), 0), 'fuel') }
         ]);
       } else {
         const data = await api('/api/chargingSessions', { before, limit: 200 });
@@ -562,8 +635,79 @@
     return direct ? buildUrl('/api/videoStream', { key, quality }) : requestUrl('/api/videoStream', { key, quality });
   }
 
+  let playerAlarmLabels = [];
+  let playerAlarmRequest = 0;
+  function alarmCategory(name) {
+    const n = String(name || '').toLowerCase();
+    if (/person|human/.test(n)) return { name: '人员', color: '#e5484d' };
+    if (/car|vehicle/.test(n)) return { name: '车辆', color: '#b78410' };
+    if (/gyro|shake/.test(n)) return { name: '晃动', color: '#9853b0' };
+    if (/motiong|vibrat/.test(n)) return { name: '震动', color: '#cc8520' };
+    return { name: String(name || '其他检测'), color: 'var(--text-2)' };
+  }
+  function drawPlayerAlarmTimeline() {
+    const video = $('playerVideo');
+    const duration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : (Number(currentVideo?.endTime) - Number(currentVideo?.startTime)) / 1000;
+    if (!(duration > 0)) { $('playerAlarmTimeline').innerHTML = ''; return; }
+    $('playerAlarmTimeline').innerHTML = playerAlarmLabels.map((label, index) => {
+      const sec = (Number(label.timeMS) - Number(currentVideo.startTime)) / 1000;
+      if (sec < 0 || sec > duration) return '';
+      const category = alarmCategory(label.results[0]?.className);
+      return `<button type="button" class="alarm-marker" data-alarm-index="${index}" style="left:${sec / duration * 100}%;background:${category.color}" title="${esc(category.name)} · ${Math.floor(sec / 60)}:${String(Math.floor(sec % 60)).padStart(2, '0')}" aria-label="跳转${esc(category.name)}检测点"></button>`;
+    }).join('');
+  }
+  function showPlayerAlarmCurrent() {
+    if (!currentVideo) return;
+    const time = Number(currentVideo.startTime) + $('playerVideo').currentTime * 1000;
+    const nearby = playerAlarmLabels.filter((l) => Math.abs(Number(l.timeMS) - time) < 3000);
+    const categories = new Map();
+    nearby.forEach((l) => l.results.forEach((r) => {
+      const category = alarmCategory(r.className);
+      categories.set(category.name, category);
+    }));
+    $('playerAlarmCurrent').innerHTML = categories.size ? [...categories.values()].map((c) => `<span style="color:${c.color};margin-right:12px">● ${esc(c.name)}检测</span>`).join('') : (playerAlarmLabels.length ? '当前时刻无附近检测事件' : '');
+  }
+  async function loadPlayerAlarms(item) {
+    const request = ++playerAlarmRequest;
+    playerAlarmLabels = [];
+    $('playerAlarmSummary').innerHTML = videoAlarmHtml(item);
+    $('playerAlarmCount').textContent = '正在加载报警检测点…';
+    $('playerAlarmTimeline').innerHTML = '';
+    $('playerAlarmCurrent').textContent = '';
+    try {
+      const info = await api('/api/videoInfo', { key: item.key || item.videoKey });
+      if (request !== playerAlarmRequest || currentVideo !== item) return;
+      const labels = info?.labels || info?.data?.labels || [];
+      playerAlarmLabels = (Array.isArray(labels) ? labels : [])
+        .filter((l) => Number.isFinite(Number(l.timeMS)) && l.timeMS !== null && Array.isArray(l.results))
+        .map((l) => ({ ...l, results: l.results.filter((r) => !/truck/i.test(String(r?.className || ''))) }))
+        .filter((l) => l.results.length)
+        .sort((a, b) => Number(a.timeMS) - Number(b.timeMS));
+      $('playerAlarmCount').textContent = playerAlarmLabels.length ? `${playerAlarmLabels.length} 个检测点 · 点击彩色标记跳转 · 人员/车辆/震动/晃动` : '该视频暂无报警检测点';
+      drawPlayerAlarmTimeline();
+      showPlayerAlarmCurrent();
+    } catch (e) {
+      if (request !== playerAlarmRequest) return;
+      $('playerAlarmCount').textContent = '检测点加载失败：' + e.message;
+    }
+  }
+  $('playerAlarmTimeline').addEventListener('click', (e) => {
+    const marker = e.target.closest('[data-alarm-index]');
+    if (!marker || !currentVideo) return;
+    const label = playerAlarmLabels[Number(marker.dataset.alarmIndex)];
+    const video = $('playerVideo');
+    if (label && Number.isFinite(video.duration)) {
+      video.currentTime = Math.max(0, Math.min(video.duration, (Number(label.timeMS) - Number(currentVideo.startTime)) / 1000));
+      showPlayerAlarmCurrent();
+    }
+  });
+  $('playerVideo').addEventListener('timeupdate', showPlayerAlarmCurrent);
+  $('playerVideo').addEventListener('loadedmetadata', drawPlayerAlarmTimeline);
+
   function openPlayer(item) {
+    $('playerStage').style.removeProperty('--video-ratio');
     currentVideo = item;
+    loadPlayerAlarms(item);
     const index = videoItems.indexOf(item);
     $('videoPrev').disabled = index <= 0;
     $('videoNext').disabled = index < 0 || index >= videoItems.length - 1;
@@ -693,7 +837,12 @@
     video.addEventListener('ended', () => pcSetPlaying(false));
     video.addEventListener('timeupdate', () => { if (!pcSeeking) pcPaint(); });
     video.addEventListener('progress', () => pcPaint());
-    video.addEventListener('loadedmetadata', () => pcPaint());
+    video.addEventListener('loadedmetadata', () => {
+      if (video.videoWidth > 0 && video.videoHeight > 0) {
+        stage.style.setProperty('--video-ratio', `${video.videoWidth} / ${video.videoHeight}`);
+      }
+      pcPaint();
+    });
     video.addEventListener('durationchange', () => pcPaint());
 
     $('pcPlay').addEventListener('click', () => { video.paused ? video.play().catch(() => {}) : video.pause(); });
@@ -782,10 +931,102 @@
     loadTrips();
   });
 
-  $('tripFilterBtn').addEventListener('click', () => loadTrips());
+  let dateTarget = 'tripStart';
+  const dateMenuLabels = () => {
+    $('tripStartMenu').textContent = $('tripStart').value ? $('tripStart').value.replaceAll('-', '/') + ' ▾' : '选择开始日期 ▾';
+    $('tripEndMenu').textContent = $('tripEnd').value ? $('tripEnd').value.replaceAll('-', '/') + ' ▾' : '选择结束日期 ▾';
+  };
+  function updateDateDays() {
+    const old = Number($('dateDay').value) || 1;
+    const days = new Date(Number($('dateYear').value), Number($('dateMonth').value), 0).getDate();
+    $('dateDay').value = String(Math.min(old, days));
+    const year = Number($('dateYear').value);
+    const month = Number($('dateMonth').value);
+    const offset = (new Date(year, month - 1, 1).getDay() + 6) % 7;
+    const other = $(dateTarget === 'tripStart' ? 'tripEnd' : 'tripStart').value;
+    const today = new Date();
+    $('dateCalendar').innerHTML = '<span></span>'.repeat(offset) + Array.from({ length: days }, (_, i) => {
+      const day = i + 1;
+      const value = `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+      const disabled = other && (dateTarget === 'tripStart' ? value > other : value < other);
+      const selected = day === Number($('dateDay').value);
+      const isToday = year === today.getFullYear() && month === today.getMonth() + 1 && day === today.getDate();
+      return `<button type="button" class="calendar-day${selected ? ' selected' : ''}${isToday ? ' today' : ''}" data-date-day="${day}" aria-label="${value}" aria-pressed="${selected}" ${disabled ? 'disabled' : ''}>${day}</button>`;
+    }).join('');
+    $('dateSelectedLabel').textContent = `${year}年${month}月${$('dateDay').value}日`;
+    $('dateMenuError').textContent = '';
+  }
+  function openDateMenu(target) {
+    dateTarget = target;
+    const date = $(target).value ? new Date($(target).value + 'T12:00:00') : new Date();
+    const year = new Date().getFullYear();
+    $('dateYear').innerHTML = Array.from({ length: 31 }, (_, i) => `<option value="${year - 20 + i}">${year - 20 + i}年</option>`).join('');
+    $('dateMonth').innerHTML = Array.from({ length: 12 }, (_, i) => `<option value="${i + 1}">${i + 1}月</option>`).join('');
+    $('dateYear').value = String(date.getFullYear());
+    $('dateMonth').value = String(date.getMonth() + 1);
+    updateDateDays();
+    $('dateDay').value = String(date.getDate());
+    updateDateDays();
+    $('dateMenuTitle').textContent = target === 'tripStart' ? '选择开始日期' : '选择结束日期';
+    $('dateMenuError').textContent = '';
+    $('dateMenuMask').hidden = false;
+    $('dateYear').focus();
+  }
+  function closeDateMenu() {
+    $('dateMenuMask').hidden = true;
+    $(dateTarget + 'Menu').focus();
+  }
+  $('tripStartMenu').addEventListener('click', () => openDateMenu('tripStart'));
+  $('tripEndMenu').addEventListener('click', () => openDateMenu('tripEnd'));
+  $('dateYear').addEventListener('change', updateDateDays);
+  $('dateMonth').addEventListener('change', updateDateDays);
+  $('dateCalendar').addEventListener('click', (e) => {
+    const button = e.target.closest('[data-date-day]');
+    if (!button || button.disabled) return;
+    $('dateDay').value = button.dataset.dateDay;
+    updateDateDays();
+  });
+  function shiftCalendarMonth(delta) {
+    const date = new Date(Number($('dateYear').value), Number($('dateMonth').value) - 1 + delta, 1);
+    if (![...$('dateYear').options].some((o) => Number(o.value) === date.getFullYear())) return;
+    $('dateYear').value = String(date.getFullYear());
+    $('dateMonth').value = String(date.getMonth() + 1);
+    updateDateDays();
+  }
+  $('datePrevMonth').addEventListener('click', () => shiftCalendarMonth(-1));
+  $('dateNextMonth').addEventListener('click', () => shiftCalendarMonth(1));
+  $('dateToday').addEventListener('click', () => {
+    const today = new Date();
+    $('dateYear').value = String(today.getFullYear());
+    $('dateMonth').value = String(today.getMonth() + 1);
+    $('dateDay').value = String(today.getDate());
+    updateDateDays();
+  });
+  $('dateMenuCancel').addEventListener('click', closeDateMenu);
+  $('dateMenuMask').addEventListener('click', (e) => { if (e.target === $('dateMenuMask')) closeDateMenu(); });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !$('dateMenuMask').hidden) closeDateMenu(); });
+  $('dateMenuConfirm').addEventListener('click', () => {
+    const value = `${$('dateYear').value}-${$('dateMonth').value.padStart(2, '0')}-${$('dateDay').value.padStart(2, '0')}`;
+    const start = dateTarget === 'tripStart' ? value : $('tripStart').value;
+    const end = dateTarget === 'tripEnd' ? value : $('tripEnd').value;
+    if (start && end && start > end) {
+      $('dateMenuError').textContent = '开始日期不能晚于结束日期，请重新选择';
+      return;
+    }
+    $(dateTarget).value = value;
+    dateMenuLabels();
+    closeDateMenu();
+  });
+  $('tripFilterBtn').addEventListener('click', () => {
+    if ($('tripStart').value && $('tripEnd').value && $('tripStart').value > $('tripEnd').value) {
+      toast('开始日期不能晚于结束日期'); return;
+    }
+    loadTrips();
+  });
   $('tripFilterReset').addEventListener('click', () => {
     $('tripStart').value = '';
     $('tripEnd').value = '';
+    dateMenuLabels();
     loadTrips();
   });
 
@@ -840,6 +1081,20 @@
     }
   });
 
+  $('electricPrice').value = localStorage.getItem('diplus_price_electric') ?? '';
+  $('fuelPrice').value = localStorage.getItem('diplus_price_fuel') ?? '';
+  $('savePrices').addEventListener('click', () => {
+    const values = [$('electricPrice').value.trim(), $('fuelPrice').value.trim()];
+    if (values.some((v) => v !== '' && (!Number.isFinite(Number(v)) || Number(v) < 0)) || !$('electricPrice').validity.valid || !$('fuelPrice').validity.valid) {
+      toast('请输入非负单价，最多保留两位小数'); return;
+    }
+    ['electric', 'fuel'].forEach((key, i) => {
+      if (values[i] === '') localStorage.removeItem('diplus_price_' + key);
+      else localStorage.setItem('diplus_price_' + key, values[i]);
+    });
+    toast('单价已保存，费用按当前单价估算');
+    loadTrips();
+  });
   $('accessProtocol').value = cfg.protocol || 'http';
   $('carIp').value = cfg.ip;
   $('carPort').value = cfg.port;

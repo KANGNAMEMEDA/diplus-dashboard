@@ -17,7 +17,7 @@
       <div class="topbar-row">
         <div>
           <h1 id="pageTitle">车况</h1>
-          <p class="subtitle" id="connectionText">未连接车机</p>
+          <p class="subtitle" id="connectionText" hidden>未连接车机</p>
         </div>
         <button class="icon-btn" id="refreshBtn" aria-label="刷新" title="刷新">
           <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
@@ -31,7 +31,7 @@
       <section class="page active" id="page-status">
         <div class="tpc-overview">
           <div class="tpc-heading"><strong>迪加 · 我的车辆</strong><span>只读车况</span></div>
-          <div class="tpc-energy"><div>电量 <span id="overviewChargingPower" hidden style="margin-left:10px;font-size:12px;color:#b5ffe5"></span><b id="overviewSoc">--</b><small id="overviewRange">电续航 --</small></div><div>油量 <b id="overviewFuel">--</b><small id="overviewFuelRange">油续航 --</small></div></div>
+          <div class="tpc-energy"><div>电量 <span id="overviewChargingPower" hidden style="margin-left:10px;font-size:12px;color:#b5ffe5"></span><span id="overviewChargeEta" hidden style="display:inline-block;margin-left:10px;font-size:11px;color:#b5ffe5"></span><b id="overviewSoc">--</b><small id="overviewRange">电续航 --</small></div><div>油量 <b id="overviewFuel">--</b><small id="overviewFuelRange">油续航 --</small></div></div>
           <div class="tpc-power"><div><small>档位</small><strong id="overviewGear">--</strong></div><div><small>电源状态</small><strong id="overviewPower">--</strong></div></div>
           <div class="tpc-car"><img src="car.jpg" alt="车辆外观参考图"><span class="tpc-tire tpc-fl" id="tire0">左前 --</span><span class="tpc-tire tpc-fr" id="tire1">右前 --</span><span class="tpc-tire tpc-rl" id="tire2">左后 --</span><span class="tpc-tire tpc-rr" id="tire3">右后 --</span></div>
           <div class="tpc-readonly">车辆状态展示 · 不含远程控制</div>
@@ -63,9 +63,9 @@
         </div>
         <div class="card form-card filter-card">
           <div class="date-filter">
-            <input class="input" id="tripStart" type="date" aria-label="开始日期">
+            <input id="tripStart" type="hidden"><button class="input" type="button" id="tripStartMenu" aria-haspopup="dialog">选择开始日期 ▾</button>
             <span class="filter-sep">至</span>
-            <input class="input" id="tripEnd" type="date" aria-label="结束日期">
+            <input id="tripEnd" type="hidden"><button class="input" type="button" id="tripEndMenu" aria-haspopup="dialog">选择结束日期 ▾</button>
           </div>
           <div class="action-row compact">
             <button class="btn primary" id="tripFilterBtn">筛选</button>
@@ -131,6 +131,13 @@
           <p class="hint">填写樱花 FRP 控制台显示的公网地址与映射端口（隧道本地目标为车机 IP:8988），即可用流量跨局域网访问。也可直接粘贴完整地址如 <code>http://abc.free.frp.one:12345</code>，保存时会自动拆分协议、地址和端口。</p>
         </div>
 
+        <div class="section-label">能耗单价</div>
+        <div class="card form-card">
+          <label class="field-label" for="electricPrice">电价（元/kWh）</label><input class="input" id="electricPrice" type="number" min="0" step="0.01" placeholder="请输入电价">
+          <label class="field-label" for="fuelPrice">油价（元/L）</label><input class="input" id="fuelPrice" type="number" min="0" step="0.01" placeholder="请输入油价">
+          <div class="action-row compact"><button class="btn primary" id="savePrices">保存单价</button></div>
+          <p class="hint">费用按所选行程能耗 × 当前设置单价估算，非实际账单；修改单价会重新计算历史记录。未设置时显示“未设置单价”。</p>
+        </div>
         <div class="section-label">安装与自签名说明</div>
         <div class="card guide-card">
           <details open>
@@ -184,6 +191,18 @@
     </nav>
   </div>
 
+  <div class="modal-mask" id="dateMenuMask" hidden style="z-index:1100">
+    <div role="dialog" aria-modal="true" aria-labelledby="dateMenuTitle" style="width:min(360px,100%);background:var(--card);color:var(--text);border-radius:20px;padding:22px;box-shadow:var(--shadow)">
+      <h3 id="dateMenuTitle" style="margin:0 0 18px">选择日期</h3>
+      <div class="calendar-toolbar"><button class="btn" id="datePrevMonth" aria-label="上个月">‹</button><select class="input" id="dateYear" aria-label="年份"></select><select class="input" id="dateMonth" aria-label="月份"></select><button class="btn" id="dateNextMonth" aria-label="下个月">›</button></div>
+      <input type="hidden" id="dateDay">
+      <div class="calendar-week"><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span><span>日</span></div>
+      <div class="calendar-days" id="dateCalendar" aria-label="选择日期"></div>
+      <div class="calendar-footer"><span id="dateSelectedLabel"></span><button class="btn" id="dateToday">今天</button></div>
+      <p id="dateMenuError" role="alert" style="min-height:20px;color:var(--red);font-size:12px"></p>
+      <div class="action-row compact"><button class="btn" id="dateMenuCancel">取消</button><button class="btn primary" id="dateMenuConfirm">确定</button></div>
+    </div>
+  </div>
   <!-- 视频播放器 -->
   <div class="modal-mask" id="playerMask" hidden>
     <div class="player-box" id="playerBox">
@@ -215,6 +234,7 @@
           <button class="pc-btn" id="pcFs" aria-label="全屏">⛶</button>
         </div>
       </div>
+      <div id="playerAlarms" class="player-alarm-panel"><div id="playerAlarmSummary"></div><div id="playerAlarmCount" class="chart-sub"></div><div id="playerAlarmTimeline" class="alarm-timeline"></div><div id="playerAlarmCurrent" class="chart-sub" aria-live="polite"></div></div>
       <div class="action-row compact">
         <button class="btn primary" id="qualityOrigin">原画</button>
         <button class="btn" id="qualityStandard">预览画质</button>
