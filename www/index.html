@@ -29,6 +29,13 @@
     <main class="content" id="content">
       <!-- 车况 -->
       <section class="page active" id="page-status">
+        <div class="tpc-overview">
+          <div class="tpc-heading"><strong>迪加 · 我的车辆</strong><span>只读车况</span></div>
+          <div class="tpc-energy"><div>电量 <span id="overviewChargingPower" hidden style="margin-left:10px;font-size:12px;color:#b5ffe5"></span><b id="overviewSoc">--</b><small id="overviewRange">电续航 --</small></div><div>油量 <b id="overviewFuel">--</b><small id="overviewFuelRange">油续航 --</small></div></div>
+          <div class="tpc-power"><div><small>档位</small><strong id="overviewGear">--</strong></div><div><small>电源状态</small><strong id="overviewPower">--</strong></div></div>
+          <div class="tpc-car"><img src="car.jpg" alt="车辆外观参考图"><span class="tpc-tire tpc-fl" id="tire0">左前 --</span><span class="tpc-tire tpc-fr" id="tire1">右前 --</span><span class="tpc-tire tpc-rl" id="tire2">左后 --</span><span class="tpc-tire tpc-rr" id="tire3">右后 --</span></div>
+          <div class="tpc-readonly">车辆状态展示 · 不含远程控制</div>
+        </div>
         <div class="hero-card card">
           <div class="hero-left">
             <div class="hero-label">电量百分比</div>
@@ -184,6 +191,7 @@
         <span id="playerTitle">视频播放</span>
         <button class="player-close" id="playerClose" aria-label="关闭">✕</button>
       </div>
+      <div class="tpc-player-nav"><button class="btn" id="videoPrev">上一条</button><button class="btn" id="videoBack">后退 10 秒</button><button class="btn" id="videoForward">前进 10 秒</button><button class="btn" id="videoNext">下一条</button></div>
       <div class="player-stage" id="playerStage">
         <video id="playerVideo" playsinline webkit-playsinline preload="auto" disablepictureinpicture></video>
         <button class="pc-bigplay" id="pcBigPlay" aria-label="播放">▶</button>

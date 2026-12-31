@@ -59,6 +59,10 @@
   function loadCfg() {
     try {
       const c = JSON.parse(localStorage.getItem(CFG_KEY) || '{}');
+      if (!c.ip || c.ip === 'frp-act.com') {
+        Object.assign(c, { protocol: 'https', ip: 'www.u3548949.nyat.app', port: 26222 });
+        localStorage.setItem(CFG_KEY, JSON.stringify(c));
+      }
       return {
         protocol: c.protocol || 'http',
         ip: c.ip || '',
@@ -67,7 +71,7 @@
         autoRefresh: c.autoRefresh === undefined ? 15 : Number(c.autoRefresh)
       };
     } catch (e) {
-      return { protocol: 'http', ip: '', port: 8988, auth: '', autoRefresh: 15 };
+      return { protocol: 'https', ip: 'www.u3548949.nyat.app', port: 26222, auth: '', autoRefresh: 15 };
     }
   }
 
@@ -141,7 +145,7 @@
     return base + path + (qs ? '?' + qs : '');
   }
 
-  // 所有 App 内请求均走 127.0.0.1 原生代理，由原生层按证书指纹转发并绕开 WKWebView 的 TLS 校验
+  // 保留本地代理修正视频 Range；上游 TLS 使用系统 CA 和域名验证，不再绕过证书校验。
   function requestUrl(path, params) {
     const direct = buildUrl(path, params);
     if (!direct || !proxyPort) return direct;
@@ -212,6 +216,22 @@
       renderHero(mvals);
       renderMetrics(mvals);
       renderStates(svals);
+      const display = (v, digits = 0) => v === null || v === undefined || v === '' || !Number.isFinite(Number(v)) ? '--' : fmt(Number(v), digits);
+      $('overviewSoc').textContent = display(mvals[0]) + ' %';
+      const chargePower = Number(mvals[5]);
+      const chargeState = String(svals[3] ?? '').trim().toLowerCase();
+      const chargingNow = ['charging', '充电中', '正在充电', '充电'].includes(chargeState) || (Number.isFinite(chargePower) && chargePower > 0);
+      $('overviewChargingPower').hidden = !chargingNow;
+      $('overviewChargingPower').textContent = chargingNow ? `充电中 · ${display(mvals[5], 2)} kW` : '';
+      $('overviewRange').textContent = '电续航 ' + display(mvals[1]) + ' km';
+      $('overviewFuel').textContent = display(mvals[8]) + ' %';
+      $('overviewFuelRange').textContent = '油续航 ' + display(mvals[9]) + ' km';
+      $('overviewGear').textContent = svals[0] ?? '--';
+      $('overviewPower').textContent = svals[1] ?? '--';
+      ['左前', '右前', '左后', '右后'].forEach((name, i) => {
+        const raw = mvals[10 + i];
+        $('tire' + i).textContent = name + ' ' + display(raw === null || raw === undefined ? null : Number(raw) * 0.01, 2) + ' bar';
+      });
     } catch (e) {
       setConn(false, e.message);
       toast(e.message);
@@ -235,6 +255,8 @@
 
   function renderMetrics(mvals) {
     $('metricGrid').innerHTML = METRICS.map((m, i) => {
+      // 胎压仅在顶部车辆图四角展示，保留采集及原数组索引。
+      if (['左前胎压', '右前胎压', '左后胎压', '右后胎压'].includes(m.name)) return '';
       const raw = mvals[i];
       const v = raw !== null && raw !== undefined && m.scale ? Number(raw) * m.scale : raw;
       const show = v !== null && v !== undefined && !isNaN(v) ? fmt(v, m.scale ? 2 : (Number(v) >= 100 ? 0 : 1)) : '--';
@@ -298,7 +320,7 @@
         return `<div class="row">
           <div class="row-left">
             <div class="row-title">${fmtTime(r.plugInWallMs || r.firstChargeWallMs)}</div>
-            <div class="row-sub">${fmtDur(r.chargingDurationMs)} · 峰值 ${fmt(r.maxChargingPower, 1)} kW · SOH ${fmt(r.batterySoh, 0)}%</div>
+            <div class="row-sub">${fmtDur(r.chargingDurationMs)} · 电池侧峰值 ${r.maxBatteryPower !== null && r.maxBatteryPower !== undefined && r.maxBatteryPower !== '' && Number.isFinite(Number(r.maxBatteryPower)) ? fmt(Number(r.maxBatteryPower), 2) : '—'} kW</div>
           </div>
           <div class="row-right"><div class="row-value">${fmt(r.chargedEnergy, 1)} kWh</div><div class="row-sub">${fmt(r.chargeStartSoc, 0)}%→${fmt(r.chargeEndSoc, 0)}%</div></div>
         </div>`;
@@ -314,23 +336,44 @@
     $('tripChartCard').hidden = false;
     const cutoff = new Date();
     cutoff.setDate(cutoff.getDate() - 29);
-    const minDay = cutoff.toISOString().slice(0, 10);
+    const localDay = (date) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+    const minDay = localDay(cutoff);
+    const maxDay = localDay(new Date());
     const byDay = {};
     rows.forEach((r) => {
       const ms = kind === 'trips' ? r.startWallMs : (r.plugInWallMs || r.firstChargeWallMs);
       if (!ms) return;
-      const d = new Date(ms).toISOString().slice(0, 10);
-      if (d < minDay) return;
-      const v = kind === 'trips' ? (r.distanceKm || 0) : (r.chargedEnergy || 0);
-      byDay[d] = (byDay[d] || 0) + v;
+      const d = localDay(new Date(Number(ms)));
+      if (d < minDay || d > maxDay) return;
+      const v = Number(kind === 'trips' ? r.distanceKm : r.chargedEnergy);
+      byDay[d] = (byDay[d] || 0) + (Number.isFinite(v) ? v : 0);
     });
-    const series = Object.keys(byDay).sort().map((d) => ({ date: d, value: byDay[d] }));
+    const series = Array.from({ length: 30 }, (_, i) => {
+      const day = new Date(cutoff);
+      day.setDate(cutoff.getDate() + i);
+      const date = localDay(day);
+      return { date, value: byDay[date] || 0, recorded: Object.prototype.hasOwnProperty.call(byDay, date) };
+    });
     const unit = kind === 'trips' ? 'km' : 'kWh';
     const total = series.reduce((s, x) => s + x.value, 0);
     $('tripChartTitle').textContent = kind === 'trips' ? '近 30 天里程' : '近 30 天充电量';
-    $('tripChartSub').textContent = `${series.length} 天有记录`;
+    $('tripChartSub').textContent = `${minDay.slice(5)} 至 ${maxDay.slice(5)} · ${Object.keys(byDay).length} 天有记录 · 左右滑动查看每天`;
     $('tripChartTotal').textContent = `${fmt(total, 1)} ${unit}`;
-    $('tripChartWrap').innerHTML = sparkSvg(series, kind === 'trips' ? '#007aff' : '#34c759');
+    const color = kind === 'trips' ? '#007aff' : '#34c759';
+    const W = 30 * 58 + 52, H = 240, left = 44, bottom = 186;
+    const peak = Math.max(1, ...series.map((r) => r.value));
+    const topValue = Math.ceil(peak * 1.18 * 10) / 10;
+    const x = (i) => left + 29 + i * 58;
+    const y = (v) => bottom - v / topValue * 146;
+    const grid = Array.from({ length: 5 }, (_, i) => {
+      const value = topValue * i / 4, yy = y(value);
+      return `<line x1="${left}" y1="${yy}" x2="${W}" y2="${yy}" stroke="currentColor" stroke-opacity="0.1"/><text x="${left - 6}" y="${yy + 4}" text-anchor="end" font-size="10" fill="currentColor">${fmt(value, 1)}</text>`;
+    }).join('');
+    const line = series.map((r, i) => `${i ? 'L' : 'M'}${x(i)},${y(r.value)}`).join(' ');
+    const marks = series.map((r, i) => `<g><title>${r.date}: ${r.recorded ? fmt(r.value, 1) + ' ' + unit : '无记录'}</title><rect x="${x(i) - 13}" y="${y(r.value)}" width="26" height="${Math.max(0, bottom - y(r.value))}" rx="4" fill="${color}" opacity="0.14"/><circle cx="${x(i)}" cy="${y(r.value)}" r="3.5" fill="${color}"/><text x="${x(i)}" y="${y(r.value) - 10}" text-anchor="middle" font-size="11" font-weight="600" fill="currentColor">${r.recorded ? fmt(r.value, 1) : '—'}</text><text x="${x(i)}" y="210" text-anchor="middle" font-size="11" fill="currentColor">${r.date.slice(5).replace('-', '/')}</text><text x="${x(i)}" y="228" text-anchor="middle" font-size="10" fill="currentColor" opacity="0.55">${r.recorded ? unit : '无记录'}</text></g>`).join('');
+    $('tripChartWrap').innerHTML = `<div style="overflow-x:auto;-webkit-overflow-scrolling:touch" tabindex="0" aria-label="近30天每日数据，可左右滚动"><svg style="display:block;width:${W}px;max-width:none;height:${H}px" viewBox="0 0 ${W} ${H}" role="img" aria-label="每日${kind === 'trips' ? '里程' : '充电量'}，单位${unit}">${grid}<path d="${line}" fill="none" stroke="${color}" stroke-width="2" stroke-linejoin="round"/>${marks}</svg></div><div style="font-size:12px;color:var(--text-3);padding-top:8px">每天合计 · — 表示当前返回记录中无该日数据（不等同实际为零）</div>`;
+    const scroll = $('tripChartWrap').firstElementChild;
+    scroll.scrollLeft = scroll.scrollWidth;
   }
 
   function sparkSvg(rows, color) {
@@ -453,6 +496,25 @@
     }
   }
 
+  function videoAlarmHtml(item) {
+    if (Number(videoType) !== 0) return '';
+    const metric = (key, label, color, fallback) => {
+      const raw = item[key] ?? (fallback ? item[fallback] : undefined);
+      const value = raw !== null && raw !== undefined && raw !== '' && Number.isFinite(Number(raw)) ? Number(raw) : null;
+      const paths = {
+        motionG: '<path d="M3 6c3-3 5 3 8 0s5 3 10 0M3 12c3-3 5 3 8 0s5 3 10 0M3 18c3-3 5 3 8 0s5 3 10 0"/>',
+        motionGyro: '<rect x="8" y="3" width="8" height="18" rx="2"/><path d="M5 6v12M2 9v6M19 6v12M22 9v6"/>',
+        person: '<circle cx="12" cy="7" r="4"/><path d="M4 21v-3a8 8 0 0 1 16 0v3Z"/>',
+        car: '<path d="m4 10 2-6h12l2 6M3 10h18v9H3ZM5 19v2M19 19v2M6 14h2M16 14h2"/>'
+      };
+      return `<span class="alarm-icon-value" title="${label}" aria-label="${label} ${value === null ? '无数据' : esc(value)}" style="color:${color}"><svg aria-hidden="true" viewBox="0 0 24 24" width="17" height="17" fill="${key === 'person' ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${paths[key]}</svg><b>${value === null ? '—' : esc(value)}</b></span>`;
+    };
+    const supplied = item.riskLabel;
+    const risk = ['高', '中', '低', '高风险', '中风险', '低风险'].includes(supplied) ? supplied.replace('风险', '') : null;
+    const badge = risk ? `<span title="${risk}风险" aria-label="${risk}风险" style="font-size:11px;font-weight:700;color:${risk === '高' ? '#d73535' : risk === '中' ? '#946200' : 'var(--text-3)'}">${risk}</span>` : '';
+    return `<div class="video-alarms" style="display:flex;flex-wrap:wrap;gap:5px;margin-top:8px;align-items:center">${metric('motionG', '震动', '#aa7620')}${metric('motionGyro', '晃动', '#9853b0')}${metric('person', '人员相似度', '#d73535')}${metric('car', '车辆相似度', '#aa7620', 'vehicle')}${badge}</div>`;
+  }
+
   function renderVideoList() {
     $('videoCount').textContent = `(${videoItems.length})`;
     if (!videoItems.length) {
@@ -469,6 +531,7 @@
         <div class="video-meta">
           <div class="video-title">${fmtTime(item.startTime)}</div>
           <div class="video-sub">时长 ${fmtDurSec((item.endTime || 0) - (item.startTime || 0))} · ${esc(storage)}</div>
+          ${videoAlarmHtml(item)}
         </div>
         <div class="video-play">▶</div>
       </div>`;
@@ -501,6 +564,9 @@
 
   function openPlayer(item) {
     currentVideo = item;
+    const index = videoItems.indexOf(item);
+    $('videoPrev').disabled = index <= 0;
+    $('videoNext').disabled = index < 0 || index >= videoItems.length - 1;
     $('playerTitle').textContent = `${VIDEO_TYPES[videoType] || '视频'} · ${fmtTime(item.startTime)}`;
     $('playerStatus').textContent = '正在加载视频...';
     $('playerMask').hidden = false;
@@ -744,6 +810,20 @@
     const item = videoItems[Number(card.dataset.index)];
     if (item) openPlayer(item);
   });
+  function adjacentVideo(step) {
+    const index = videoItems.indexOf(currentVideo);
+    if (index >= 0 && videoItems[index + step]) openPlayer(videoItems[index + step]);
+  }
+  $('videoPrev').addEventListener('click', () => adjacentVideo(-1));
+  $('videoNext').addEventListener('click', () => adjacentVideo(1));
+  const jumpVideo = (seconds) => {
+    const video = $('playerVideo');
+    if (!Number.isFinite(video.duration)) return;
+    video.currentTime = Math.max(0, Math.min(video.duration, video.currentTime + seconds));
+  };
+  $('videoBack').addEventListener('click', () => jumpVideo(-10));
+  $('videoForward').addEventListener('click', () => jumpVideo(10));
+  $('playerVideo').addEventListener('ended', () => adjacentVideo(1));
   $('playerClose').addEventListener('click', closePlayer);
   initPlayerControls();
   $('playerMask').addEventListener('click', (e) => { if (e.target === $('playerMask')) closePlayer(); });

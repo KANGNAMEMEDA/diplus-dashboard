@@ -5,61 +5,28 @@ import Security
 import CryptoKit
 import Network
 
-/// 精确证书指纹白名单：只信任 frp-act.com 的这张自签证书，其它一律拒绝。
+/// 受限上游配置：新域名使用系统标准 TLS，保留类型名兼容工程引用。
 enum FrpCertPinning {
-    static let trustedHost = "frp-act.com"
-    // SakuraFrp Automatic TLS sn.776466882 (DNS: frp-act.com)
-    // SHA-256(DER) = b371ec27c430caaf7b20f4bb3f342c41d6f098ba86cf6c0f5ee66abe82f5b8e2
-    // 有效期: 2026-06-12 ~ 2027-06-12；证书更换后需同步更新此常量
-    static let trustedCertDER = "MIIDODCCAiCgAwIBAgIELkfxwjANBgkqhkiG9w0BAQsFADBQMQswCQYDVQQGEwJDTjEtMCsGA1UEAxMkU2FrdXJhRnJwIEF1dG9tYXRpYyBUTFMgc24uNzc2NDY2ODgyMRIwEAYDVQQFEwk3NzY0NjY4ODIwHhcNMjYwNjEyMTUyMDI1WhcNMjcwNjEyMTUyMDI1WjBQMQswCQYDVQQGEwJDTjEtMCsGA1UEAxMkU2FrdXJhRnJwIEF1dG9tYXRpYyBUTFMgc24uNzc2NDY2ODgyMRIwEAYDVQQFEwk3NzY0NjY4ODIwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQC+nSCZVUnw0t/AGK8qgP4VipP3Jvv3AsA/L/H6fNZq6uxYXAWnHhEbpsKlKaDPbv5yzz6nZngfbHlUv54dTE6n1Irfbvbe3Md/K0FEkfyAVQ25HyzE14/OLDyn/I0eY5aVHS/PPCnWYJmgfzcYoQ3UA0EDbixXzkCBCImJmoEqVJtKFs0koRE/M2CKKjElhCGfTqZvJiUYmKP4X0CUAAKdyvelkTkHcMHf6q9NPyn/Z3B/Colmnhgf5gJJTecrfx+iTUJdJ862lUH+Cgm9jIiS9KBsqYtx95hWV+Ri7NDIHwtwh5pR/XvEvYsbkImwhbKk/kqrACMqAhwgdu6G+iQVAgMBAAGjGjAYMBYGA1UdEQQPMA2CC2ZycC1hY3QuY29tMA0GCSqGSIb3DQEBCwUAA4IBAQA4wtb4b04oUjrP93qggobP5uucjsUHSeJQSyi5qw5VA/MtRj0r6Qu0qQwpBj9o8r21986U5GpwlmWNmNNcVS5mnfWTi40ub5J/FScoeR2nZwF8UCoPhurcLYJwFVaNm5cQmiLdASz0VKR9pDlpqiTf+5pEKJJVT6ELIrcDd6+YkYc0roVb2DmcoILZKW3CXvlZaG+XnOEAb2ws7TwBvVAaxbItTFoYJpNI+XnBK/huUC5tdB0y6VE3bXP+KsXAnKfZUFrrEATzkBLFaFe4GTcHu62hUsgZqCiAuJXyJK8rrvQeyGi6UtcNB1DsBXoTc7OCkr6TQ3VUZnHEOP5LylFW"
-    static let expectedDER = Data(base64Encoded: trustedCertDER) ?? Data()
-
-    /// Network.framework 的底层 TLS 验证：指纹一致即放行，完全绕开 iOS 18.4+ 的 SecTrust 非 CA 证书限制。
+    static let trustedHost = "www.u3548949.nyat.app"
+    /// 标准 TLS：由系统验证 CA 信任链、有效期与目标域名。
     static func makeTLSOptions() -> NWProtocolTLS.Options {
         let tls = NWProtocolTLS.Options()
-        let verifyQueue = DispatchQueue(label: "com.personal.diplus.tls.verify")
-        sec_protocol_options_set_verify_block(tls.securityProtocolOptions,
-            { _, trustRef, complete in
-                let trust = sec_trust_copy_ref(trustRef).takeRetainedValue()
-                let expected = FrpCertPinning.expectedDER
-                var matched = false
-                for i in 0..<SecTrustGetCertificateCount(trust) {
-                    if let cert = SecTrustGetCertificateAtIndex(trust, i),
-                       (SecCertificateCopyData(cert) as Data) == expected {
-                        matched = true
-                        break
-                    }
-                }
-                complete(matched)
-            }, verifyQueue)
+        // 使用系统默认 CA 信任链和域名验证，不设置自定义放行回调。
+        trustedHost.withCString { hostname in
+            sec_protocol_options_set_tls_server_name(tls.securityProtocolOptions, hostname)
+        }
         return tls
     }
 
     /// WKWebView 证书挑战回调（双保险，主链路已改走本地代理）
     static func accept(_ challenge: URLAuthenticationChallenge,
                        completionHandler completion: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) -> Bool {
-        let space = challenge.protectionSpace
-        guard space.authenticationMethod == NSURLAuthenticationMethodServerTrust,
-              space.host == trustedHost,
-              challenge.previousFailureCount == 0,
-              let trust = space.serverTrust,
-              let leaf = SecTrustGetCertificateAtIndex(trust, 0),
-              (SecCertificateCopyData(leaf) as Data) == expectedDER else {
-            return false
-        }
-        SecTrustSetAnchorCertificates(trust, [leaf] as CFArray)
-        SecTrustSetAnchorCertificatesOnly(trust, true)
-        var evalError: CFError?
-        if !SecTrustEvaluateWithError(trust, &evalError),
-           let exceptions = SecTrustCopyExceptions(trust) {
-            SecTrustSetExceptions(trust, exceptions)
-        }
-        completion(.useCredential, URLCredential(trust: trust))
-        return true
+        // 不接管证书挑战，交由 Capacitor / WKWebView 执行系统默认验证。
+        return false
     }
 }
 
-/// 单个本地代理连接：解析 __dst，用 Network.framework 直连上游并按指纹校验 TLS，原始 HTTP 流透传。
+/// 单个本地代理连接：解析 __dst，用 Network.framework 直连上游并按系统信任策略校验 TLS，原始 HTTP 流透传。
 private final class ProxyConnection: NSObject {
     private let clientFD: Int32
     private var upstream: NWConnection?
@@ -148,7 +115,8 @@ private final class ProxyConnection: NSObject {
               let host = targetBase.host,
               targetBase.scheme == "https",
               host == FrpCertPinning.trustedHost,
-              let port = targetBase.port.map({ UInt16($0) }),
+              targetBase.user == nil, targetBase.password == nil,
+              let port = UInt16(exactly: targetBase.port ?? 443), port == 26222,
               let nwPort = NWEndpoint.Port(rawValue: port) else {
             fail("invalid or untrusted __dst")
             return
@@ -388,7 +356,7 @@ private enum ProxyIO {
     }
 }
 
-/// 127.0.0.1 上的轻量 HTTP 转发服务，使 WKWebView 的 fetch / video 不接触自签证书。
+/// 127.0.0.1 上的轻量 HTTP 转发服务，为 WKWebView 视频修正上游 Range 响应。
 final class LocalProxyServer {
     static let shared = LocalProxyServer()
     private var listenFD: Int32 = -1
