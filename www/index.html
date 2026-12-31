@@ -179,12 +179,34 @@
 
   <!-- 视频播放器 -->
   <div class="modal-mask" id="playerMask" hidden>
-    <div class="player-box">
+    <div class="player-box" id="playerBox">
       <div class="player-head">
         <span id="playerTitle">视频播放</span>
         <button class="player-close" id="playerClose" aria-label="关闭">✕</button>
       </div>
-      <video id="playerVideo" controls playsinline webkit-playsinline preload="metadata"></video>
+      <div class="player-stage" id="playerStage">
+        <video id="playerVideo" playsinline webkit-playsinline preload="auto" disablepictureinpicture></video>
+        <button class="pc-bigplay" id="pcBigPlay" aria-label="播放">▶</button>
+        <div class="pc-controls" id="pcControls">
+          <button class="pc-btn" id="pcPlay" aria-label="播放/暂停">▶</button>
+          <span class="pc-time" id="pcCur">00:00</span>
+          <div class="pc-seek" id="pcSeek">
+            <div class="pc-seek-track"></div>
+            <div class="pc-seek-buf" id="pcBuf"></div>
+            <div class="pc-seek-fill" id="pcFillBar"></div>
+            <div class="pc-thumb" id="pcThumb"></div>
+          </div>
+          <span class="pc-time" id="pcDur">00:00</span>
+          <select class="pc-rate" id="pcRate" aria-label="倍速">
+            <option value="0.5">0.5x</option>
+            <option value="1" selected>1x</option>
+            <option value="1.25">1.25x</option>
+            <option value="1.5">1.5x</option>
+            <option value="2">2x</option>
+          </select>
+          <button class="pc-btn" id="pcFs" aria-label="全屏">⛶</button>
+        </div>
+      </div>
       <div class="action-row compact">
         <button class="btn primary" id="qualityOrigin">原画</button>
         <button class="btn" id="qualityStandard">预览画质</button>

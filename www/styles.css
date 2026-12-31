@@ -224,9 +224,67 @@ button { cursor: pointer; border: none; background: none; }
   font-size: 14px; font-weight: 600; margin-bottom: 10px;
 }
 .player-close { width: 28px; height: 28px; border-radius: 50%; background: var(--card-soft); color: var(--text-2); }
-#playerVideo {
-  width: 100%; max-height: 62vh; background: #000; border-radius: 10px; display: block;
+.player-stage {
+  position: relative; width: 100%; background: #000; border-radius: 10px;
+  overflow: hidden; aspect-ratio: 16 / 9;
 }
+#playerVideo { width: 100%; height: 100%; object-fit: contain; display: block; background: #000; }
+
+/* 自定义播放器控制 */
+.pc-bigplay {
+  position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+  width: 64px; height: 64px; border-radius: 50%; border: none;
+  background: rgba(0, 0, 0, 0.55); color: #fff; font-size: 24px;
+  display: grid; place-items: center;
+}
+.pc-bigplay:active { background: rgba(10, 132, 255, 0.75); }
+.pc-controls {
+  position: absolute; left: 0; right: 0; bottom: 0; z-index: 2;
+  display: flex; align-items: center; gap: 6px;
+  padding: 20px 10px calc(env(safe-area-inset-bottom) * 0 + 8px);
+  background: linear-gradient(transparent, rgba(0, 0, 0, 0.72));
+  transition: opacity 0.25s;
+}
+.player-stage.pc-hide .pc-controls { opacity: 0; pointer-events: none; }
+.pc-btn {
+  width: 32px; height: 32px; flex-shrink: 0; border: none; border-radius: 8px;
+  background: transparent; color: #fff; font-size: 16px; display: grid; place-items: center;
+}
+.pc-btn:active { background: rgba(255, 255, 255, 0.18); }
+.pc-time {
+  color: #fff; font-size: 11px; font-variant-numeric: tabular-nums;
+  min-width: 36px; text-align: center; flex-shrink: 0;
+}
+.pc-rate {
+  flex-shrink: 0; border: none; border-radius: 6px; padding: 3px 1px;
+  background: rgba(255, 255, 255, 0.18); color: #fff; font-size: 11px;
+}
+.pc-seek { position: relative; flex: 1; height: 28px; display: flex; align-items: center; touch-action: none; }
+.pc-seek-track { position: absolute; left: 0; right: 0; height: 4px; border-radius: 2px; background: rgba(255, 255, 255, 0.28); }
+.pc-seek-buf { position: absolute; left: 0; height: 4px; border-radius: 2px; background: rgba(255, 255, 255, 0.42); }
+.pc-seek-fill { position: absolute; left: 0; height: 4px; border-radius: 2px; background: #0a84ff; }
+.pc-thumb {
+  position: absolute; width: 14px; height: 14px; border-radius: 50%;
+  background: #fff; transform: translateX(-50%);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45); pointer-events: none;
+}
+
+/* 自定义全屏（CSS 实现，WKWebView 无标准 Fullscreen API） */
+.player-box.pc-full {
+  position: fixed; inset: 0; max-width: none; max-height: none;
+  border-radius: 0; padding: 0; overflow: hidden; z-index: 70;
+  background: #000; display: flex; flex-direction: column;
+}
+.player-box.pc-full .player-head {
+  position: absolute; top: 0; left: 0; right: 0; z-index: 5;
+  padding: calc(env(safe-area-inset-top) + 8px) 12px 24px;
+  color: #fff; background: linear-gradient(rgba(0, 0, 0, 0.6), transparent);
+}
+.player-box.pc-full .player-close { background: rgba(255, 255, 255, 0.16); color: #fff; }
+.player-box.pc-full .player-stage { flex: 1; aspect-ratio: auto; border-radius: 0; }
+.player-box.pc-full #playerVideo { object-fit: contain; }
+.player-box.pc-full .action-row, .player-box.pc-full .status-line { display: none; }
+.player-box.pc-full .pc-controls { padding-bottom: calc(env(safe-area-inset-bottom) + 10px); }
 
 .guide-card { padding: 4px 14px; }
 .guide-card details { border-bottom: 1px solid var(--line); padding: 10px 0; }

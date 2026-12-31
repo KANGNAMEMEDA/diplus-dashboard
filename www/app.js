@@ -542,7 +542,7 @@
     video.src = url;
     video.load();
     video.play().catch(() => {
-      if (status.textContent === '正在加载视频...') status.textContent = '点视频播放键开始播放';
+      if (status.textContent === '正在加载视频...') status.textContent = '点中间播放键或下方 ▶ 开始播放';
     });
   }
 
@@ -553,8 +553,127 @@
     video.onloadeddata = null;
     video.removeAttribute('src');
     video.load();
+    video.playbackRate = 1;
+    $('pcRate').value = '1';
+    $('playerStage').classList.remove('pc-hide');
+    pcSeeking = false;
     currentVideo = null;
     $('playerMask').hidden = true;
+  }
+
+  // ---------- 自定义播放器控制 ----------
+  let pcSeeking = false;
+  let pcSeekRatio = 0;
+  let pcWasPlaying = false;
+  let pcHideTimer = null;
+
+  function fmtClock(sec) {
+    if (!isFinite(sec) || sec < 0) sec = 0;
+    sec = Math.floor(sec);
+    const h = Math.floor(sec / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    const s = sec % 60;
+    const mm = h ? String(m).padStart(2, '0') : String(m);
+    return (h ? h + ':' : '') + mm + ':' + String(s).padStart(2, '0');
+  }
+
+  function pcPaint(ratioOverride) {
+    const video = $('playerVideo');
+    const dur = isFinite(video.duration) ? video.duration : 0;
+    let ratio = dur > 0 ? video.currentTime / dur : 0;
+    if (ratioOverride !== undefined) ratio = ratioOverride;
+    ratio = Math.min(1, Math.max(0, ratio));
+    let buf = 0;
+    try {
+      if (video.buffered.length && dur > 0) buf = video.buffered.end(video.buffered.length - 1) / dur;
+    } catch (e) { /* ignore */ }
+    $('pcCur').textContent = fmtClock(ratio * dur);
+    $('pcDur').textContent = fmtClock(dur);
+    $('pcFillBar').style.width = (ratio * 100).toFixed(2) + '%';
+    $('pcBuf').style.width = (Math.min(1, buf) * 100).toFixed(2) + '%';
+    $('pcThumb').style.left = (ratio * 100).toFixed(2) + '%';
+  }
+
+  function pcShowControls() {
+    $('playerStage').classList.remove('pc-hide');
+    if (pcHideTimer) { clearTimeout(pcHideTimer); pcHideTimer = null; }
+  }
+
+  function pcArmHide() {
+    if (pcHideTimer) clearTimeout(pcHideTimer);
+    pcHideTimer = setTimeout(() => {
+      if (!$('playerVideo').paused) $('playerStage').classList.add('pc-hide');
+    }, 3200);
+  }
+
+  function pcSetPlaying(playing) {
+    $('pcPlay').textContent = playing ? '⏸' : '▶';
+    $('pcBigPlay').hidden = playing;
+    if (playing) { pcShowControls(); pcArmHide(); } else { pcShowControls(); }
+  }
+
+  function pcSeekRatioFromEvent(e) {
+    const rect = $('pcSeek').getBoundingClientRect();
+    return Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
+  }
+
+  function initPlayerControls() {
+    const video = $('playerVideo');
+    const stage = $('playerStage');
+    const seek = $('pcSeek');
+
+    video.addEventListener('play', () => pcSetPlaying(true));
+    video.addEventListener('pause', () => pcSetPlaying(false));
+    video.addEventListener('ended', () => pcSetPlaying(false));
+    video.addEventListener('timeupdate', () => { if (!pcSeeking) pcPaint(); });
+    video.addEventListener('progress', () => pcPaint());
+    video.addEventListener('loadedmetadata', () => pcPaint());
+    video.addEventListener('durationchange', () => pcPaint());
+
+    $('pcPlay').addEventListener('click', () => { video.paused ? video.play().catch(() => {}) : video.pause(); });
+    $('pcBigPlay').addEventListener('click', () => { video.play().catch(() => {}); });
+    $('pcRate').addEventListener('change', () => {
+      video.playbackRate = Number($('pcRate').value) || 1;
+      toast('倍速 ' + $('pcRate').value + 'x');
+    });
+    $('pcFs').addEventListener('click', () => {
+      $('playerBox').classList.toggle('pc-full');
+      pcShowControls();
+      if (!video.paused) pcArmHide();
+    });
+
+    // 点视频区域：播放中切换控制条显隐，暂停时播放
+    video.addEventListener('click', () => {
+      if (video.paused) { video.play().catch(() => {}); return; }
+      if (stage.classList.contains('pc-hide')) pcShowControls();
+      else { stage.classList.add('pc-hide'); if (pcHideTimer) clearTimeout(pcHideTimer); }
+    });
+
+    // 进度条拖动（Pointer Events，iOS 13+ 支持）
+    seek.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      pcSeeking = true;
+      pcWasPlaying = !video.paused;
+      video.pause();
+      try { seek.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
+      pcSeekRatio = pcSeekRatioFromEvent(e);
+      pcPaint(pcSeekRatio);
+    });
+    seek.addEventListener('pointermove', (e) => {
+      if (!pcSeeking) return;
+      pcSeekRatio = pcSeekRatioFromEvent(e);
+      pcPaint(pcSeekRatio);
+    });
+    const commitSeek = () => {
+      if (!pcSeeking) return;
+      pcSeeking = false;
+      const dur = isFinite(video.duration) ? video.duration : 0;
+      if (dur > 0) video.currentTime = pcSeekRatio * dur;
+      if (pcWasPlaying) video.play().catch(() => {});
+      pcPaint();
+    };
+    seek.addEventListener('pointerup', commitSeek);
+    seek.addEventListener('pointercancel', commitSeek);
   }
 
   // ---------- 定时器 ----------
@@ -626,6 +745,7 @@
     if (item) openPlayer(item);
   });
   $('playerClose').addEventListener('click', closePlayer);
+  initPlayerControls();
   $('playerMask').addEventListener('click', (e) => { if (e.target === $('playerMask')) closePlayer(); });
   $('qualityOrigin').addEventListener('click', () => setQuality('origin'));
   $('qualityStandard').addEventListener('click', () => setQuality('standard'));
