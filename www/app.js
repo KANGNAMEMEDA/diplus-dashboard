@@ -37,6 +37,9 @@
   let videoDay = '';
   let videoItems = [];
   let currentVideo = null;
+  let activeVideoQuality = 'origin';
+  let localVideoObjectUrl = null;
+  let videoLoadVersion = 0;
   const coverCache = {};
   let timer = null;
   let busy = false;
@@ -199,7 +202,7 @@
     return `http://127.0.0.1:${proxyPort}${direct.slice(baseUrl().length)}` + sep + '__dst=' + encodeURIComponent(baseUrl());
   }
 
-  async function api(path, params) {
+  async function api(path, params, freshOnly = false) {
     const url = requestUrl(path, params);
     if (!url) throw new Error('请先在「设置」填写访问地址');
     const ctrl = new AbortController();
@@ -220,7 +223,7 @@
       return data;
     } catch (e) {
       const snapshot = getLocalSnapshot(historyCacheKey(path, params));
-      if (snapshot && path !== '/api/getVal') {
+      if (!freshOnly && snapshot && path !== '/api/getVal') {
         showCacheNote(true, snapshot.at);
         return snapshot.data;
       }
@@ -249,7 +252,7 @@
 
   // ---------- 车况 ----------
   async function loadStatus() {
-    if (busy) return;
+    if (busy || !$('playerMask').hidden) return;
     busy = true;
     $('refreshBtn').classList.add('spin');
     try {
@@ -547,13 +550,10 @@
     };
   }
 
-  async function loadTrips() {
-    try {
-      const { startMs, endMs } = tripFilterRange();
-      const before = (isFinite(endMs) ? endMs : Date.now() + 86400000) + 1;
+  let tripLoadVersion = 0;
+  function renderTripData(data, kind, startMs, endMs) {
       let rows = [];
-      if (tripKind === 'trips') {
-        const data = await api('/api/tripStatistics', { before, limit: 200 });
+      if (kind === 'trips') {
         rows = (Array.isArray(data) ? data : []).filter((r) => {
           const t = recordTime(r, 'trips');
           return t >= startMs && t <= endMs;
@@ -572,7 +572,6 @@
           { k: '油耗', v: fmt(rows.reduce((s, r) => s + (Number(r.fuelDelta) || 0), 0), 2), u: 'L', cost: costText(rows.reduce((s, r) => s + (Number(r.fuelDelta) || 0), 0), 'fuel') }
         ]);
       } else {
-        const data = await api('/api/chargingSessions', { before, limit: 200 });
         rows = (Array.isArray(data) ? data : []).filter((r) => {
           const t = recordTime(r, 'charging');
           return t >= startMs && t <= endMs;
@@ -583,12 +582,47 @@
           { k: '最大功率', v: fmt(Math.max(0, ...rows.map((r) => r.maxChargingPower || 0)), 1), u: 'kW' }
         ]);
       }
-      renderTripChart(rows, tripKind);
-      renderTripList(rows, tripKind);
-    } catch (e) {
+      renderTripChart(rows, kind);
+      renderTripList(rows, kind);
+  }
+  function tripCacheNote(cached, at, message = '') {
+    const el = $('tripCacheNote');
+    el.hidden = false;
+    el.textContent = (cached ? '本机缓存 · ' : '更新成功 · ') + new Date(at).toLocaleString('zh-CN') + (message ? ' · ' + message : '');
+  }
+  async function loadTrips() {
+    const version = ++tripLoadVersion;
+    const kind = tripKind;
+    const scope = baseUrl();
+    const { startMs, endMs } = tripFilterRange();
+    const before = (isFinite(endMs) ? endMs : Date.now() + 86400000) + 1;
+    const path = kind === 'trips' ? '/api/tripStatistics' : '/api/chargingSessions';
+    const params = { before, limit: 200 };
+    const key = historyCacheKey(path, params);
+    const snapshot = getLocalSnapshot(key);
+    const cached = snapshot && Array.isArray(snapshot.data);
+    if (cached) {
+      renderTripData(snapshot.data, kind, startMs, endMs);
+      tripCacheNote(true, snapshot.at, '正在尝试更新');
+    } else {
       $('tripSummary').innerHTML = '';
-      $('tripList').innerHTML = '<div class="empty">读取失败：' + esc(e.message) + '</div>';
       $('tripChartWrap').innerHTML = '';
+      $('tripList').innerHTML = '<div class="empty">正在读取记录…</div>';
+      $('tripCacheNote').hidden = true;
+    }
+    try {
+      const data = await api(path, params, true);
+      if (version !== tripLoadVersion || scope !== baseUrl()) return;
+      if (!Array.isArray(data)) throw new Error('记录格式异常');
+      renderTripData(data, kind, startMs, endMs);
+      tripCacheNote(false, Date.now());
+    } catch (e) {
+      if (version !== tripLoadVersion || scope !== baseUrl()) return;
+      if (cached) {
+        tripCacheNote(true, snapshot.at, '未能连接 FRP，保留上次记录');
+      } else {
+        $('tripList').innerHTML = '<div class="empty">暂无本机缓存，读取失败：' + esc(e.message) + '</div>';
+      }
     }
   }
 
@@ -677,12 +711,29 @@
         <div class="video-play">▶</div>
       </div>`;
     }).join('');
+    const shownItems = videoItems;
+    VideoCache.list(baseUrl()).then(rows => {
+      if (videoItems !== shownItems) return;
+      const keys = new Set(rows.map(r => r.key));
+      $('videoList').querySelectorAll('.video-card').forEach(card => {
+        if (keys.has(card.dataset.key)) {
+          const label = document.createElement('span');
+          if (card.querySelector('.cached-badge')) return;
+          label.className = 'cached-badge';
+          label.textContent = ' · 已下载';
+          label.style.color = 'var(--blue)';
+          card.querySelector('.video-title').appendChild(label);
+        }
+      });
+    }).catch(() => {});
     fillCovers();
   }
 
   async function fillCovers() {
+    if (!$('playerMask').hidden) return;
     const limit = Math.min(videoItems.length, 8);
     for (let i = 0; i < limit; i++) {
+      if (!$('playerMask').hidden) break;
       const item = videoItems[i];
       const key = item.key || item.videoKey || '';
       if (!key || coverCache[key] !== undefined) continue;
@@ -787,14 +838,26 @@
 
   async function setQuality(quality) {
     if (!currentVideo) return;
-    const key = currentVideo.key || currentVideo.videoKey || '';
+    const item = currentVideo;
+    const loadVersion = ++videoLoadVersion;
+    const key = item.key || item.videoKey || '';
     const video = $('playerVideo');
+    // 清除上一条的事件和网络源，再异步读取缓存，避免旧错误污染新播放。
+    video.onerror = null; video.onloadeddata = null;
+    video.pause(); video.removeAttribute('src'); video.load();
     const status = $('playerStatus');
     $('qualityOrigin').classList.toggle('primary', quality === 'origin');
     $('qualityStandard').classList.toggle('primary', quality === 'standard');
     status.textContent = '正在加载视频...';
 
-    if (quality === 'standard') {
+    let cached;
+    try { cached = await VideoCache.get(baseUrl(), key, quality); } catch (_) {}
+    if (loadVersion !== videoLoadVersion || currentVideo !== item) return;
+    if (quality === 'origin' && !cached) {
+      try { cached = await VideoCache.get(baseUrl(), key, 'standard'); } catch (_) {}
+    }
+    if (loadVersion !== videoLoadVersion || currentVideo !== item) return;
+    if (quality === 'standard' && !cached) {
       status.textContent = '正在检查预览画质...';
       try {
         let ready = false;
@@ -811,12 +874,35 @@
         quality = 'origin';
       }
     }
-    const url = streamUrl(key, quality);
+    if (loadVersion !== videoLoadVersion || currentVideo !== item) return;
+    activeVideoQuality = cached ? cached.quality : quality;
+    if (localVideoObjectUrl) URL.revokeObjectURL(localVideoObjectUrl);
+    localVideoObjectUrl = cached ? URL.createObjectURL(cached.blob) : null;
+    const url = localVideoObjectUrl || streamUrl(key, quality);
+    let networkRetries = 0;
     video.onerror = () => {
       const code = video.error ? video.error.code : '?';
-      status.textContent = '视频加载失败（错误码 ' + code + '），可点「复制链接」在 Safari 打开';
+      if (!cached && code === 2 && networkRetries < 2 && loadVersion === videoLoadVersion) {
+        networkRetries++;
+        const resumeAt = Number.isFinite(video.currentTime) ? video.currentTime : 0;
+        status.textContent = `视频连接中断，正在重连 ${networkRetries}/2…`;
+        setTimeout(() => {
+          if (loadVersion !== videoLoadVersion || currentVideo !== item) return;
+          video.addEventListener('loadedmetadata', () => {
+            if (loadVersion !== videoLoadVersion) return;
+            if (resumeAt > 0) video.currentTime = resumeAt;
+            video.play().catch(() => {});
+          }, { once: true });
+          video.src = url;
+          video.load();
+        }, 1000 * networkRetries);
+        return;
+      }
+      status.textContent = cached
+        ? `已下载视频无法播放（错误码 ${code}）。可尝试另一画质；需要重新下载时请先清空已下载视频。`
+        : `视频读取失败（错误码 ${code}），可重试或先“下载视频”后播放`;
     };
-    video.onloadeddata = () => { status.textContent = ''; };
+    video.onloadeddata = () => { status.textContent = cached ? '正在播放已下载视频 · ' + (cached.quality === 'origin' ? '原画' : '预览画质') : ''; };
     video.src = url;
     video.load();
     video.play().catch(() => {
@@ -825,6 +911,8 @@
   }
 
   function closePlayer() {
+    videoLoadVersion++;
+    if (localVideoObjectUrl) { URL.revokeObjectURL(localVideoObjectUrl); localVideoObjectUrl = null; }
     const video = $('playerVideo');
     video.pause();
     video.onerror = null;
@@ -1132,10 +1220,72 @@
   };
   $('videoBack').addEventListener('click', () => jumpVideo(-10));
   $('videoForward').addEventListener('click', () => jumpVideo(10));
-  $('playerVideo').addEventListener('ended', () => adjacentVideo(1));
+  $('playerVideo').addEventListener('ended', () => {
+    const finished = currentVideo;
+    const quality = activeVideoQuality;
+    if (finished) {
+      cacheCurrentVideo(finished, quality, false).finally(() => {
+        if (currentVideo === finished && $('playerVideo').ended) adjacentVideo(1);
+      });
+    }
+  });
   $('playerClose').addEventListener('click', closePlayer);
   initPlayerControls();
   $('playerMask').addEventListener('click', (e) => { if (e.target === $('playerMask')) closePlayer(); });
+  async function cacheCurrentVideo(item, quality, manual) {
+    const scope = baseUrl();
+    const key = item.key || item.videoKey;
+    const button = $('downloadVideo');
+    if (manual) { button.disabled = true; button.textContent = '下载中…'; }
+    if (currentVideo === item) $('playerStatus').textContent = manual ? '正在下载原画，请稍候…' : '播放结束，正在下载视频…';
+    try {
+      await VideoCache.save(scope, item, quality, streamUrl(key, quality));
+      if (scope === baseUrl()) {
+        $('videoList').querySelectorAll('.video-card').forEach(card => {
+          if (card.dataset.key !== String(key) || card.querySelector('.cached-badge')) return;
+          const badge = document.createElement('span');
+          badge.className = 'cached-badge'; badge.textContent = ' · 已下载';
+          badge.style.color = 'var(--blue)'; card.querySelector('.video-title').appendChild(badge);
+        });
+      }
+      if (currentVideo === item) $('playerStatus').textContent = '已下载视频，可离线重播';
+      toast('视频已下载视频，可在软件内离线播放');
+      return true;
+    } catch (e) {
+      if (currentVideo === item) $('playerStatus').textContent = '下载失败：' + (e.message || e);
+      toast('视频下载失败：' + (e.message || e));
+      return false;
+    }
+    finally { if (manual) { button.disabled = false; button.textContent = '下载视频'; } }
+  }
+  $('downloadVideo').addEventListener('click', () => {
+    if (!currentVideo) return;
+    const item = currentVideo;
+    videoLoadVersion++;
+    const video = $('playerVideo');
+    video.pause(); video.onerror = null; video.onloadeddata = null;
+    video.removeAttribute('src'); video.load();
+    cacheCurrentVideo(item, 'origin', true).then((saved) => {
+      if (saved && currentVideo === item) setQuality('origin');
+    });
+  });
+  $('showCachedVideos').addEventListener('click', async () => {
+    try {
+      const rows = await VideoCache.list(baseUrl());
+      const unique = new Map(rows.map(r => [r.key, r.item]));
+      videoItems = [...unique.values()];
+      document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.page === 'video'));
+      document.querySelectorAll('.page').forEach(p => p.classList.toggle('active', p.id === 'page-video'));
+      $('pageTitle').textContent = '下载视频';
+      renderVideoList();
+      $('videoCount').textContent = `已下载视频 (${videoItems.length})`;
+    } catch (e) { toast('下载视频不可用：' + e.message); }
+  });
+  $('clearCachedVideos').addEventListener('click', async () => {
+    if (!confirm('清空下载视频？之后需要重新联网读取。')) return;
+    try { await VideoCache.clear(baseUrl()); toast('下载视频已清空'); }
+    catch (e) { toast(e.message); }
+  });
   $('qualityOrigin').addEventListener('click', () => setQuality('origin'));
   $('qualityStandard').addEventListener('click', () => setQuality('standard'));
   $('copyStreamUrl').addEventListener('click', async () => {

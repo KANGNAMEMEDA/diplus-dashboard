@@ -101,7 +101,7 @@ private final class ProxyConnection: NSObject {
 
         if method == "OPTIONS" {
             ProxyIO.writeAll(clientFD, "HTTP/1.1 204 No Content\r\n" +
-                "Access-Control-Allow-Origin: *\r\n" +
+                "Access-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: Content-Range, Content-Length\r\n" +
                 "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n" +
                 "Access-Control-Allow-Headers: *\r\n" +
                 "Content-Length: 0\r\nConnection: close\r\n\r\n")
@@ -269,7 +269,7 @@ private final class ProxyConnection: NSObject {
             }
 
             let text = lines.joined(separator: "\r\n") +
-                "\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nConnection: close\r\n\r\n"
+                "\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: Content-Range, Content-Length\r\nAccess-Control-Allow-Headers: *\r\nConnection: close\r\n\r\n"
             let rest = Data(pending.suffix(from: range.upperBound))
             pending = Data()
             wroteHeader = true
@@ -306,7 +306,7 @@ private final class ProxyConnection: NSObject {
             let body = ("Proxy error: " + reason).data(using: .utf8) ?? Data()
             ProxyIO.writeAll(clientFD, "HTTP/1.1 502 Bad Gateway\r\n" +
                 "Content-Type: text/plain; charset=utf-8\r\n" +
-                "Access-Control-Allow-Origin: *\r\n" +
+                "Access-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: Content-Range, Content-Length\r\n" +
                 "Content-Length: \(body.count)\r\nConnection: close\r\n\r\n")
             ProxyIO.writeAll(clientFD, body)
         }
