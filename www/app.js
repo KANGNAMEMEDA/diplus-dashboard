@@ -133,6 +133,52 @@
     toast._t = setTimeout(() => { el.hidden = true; }, 2800);
   }
 
+  // 仅保存读数和历史 JSON，不保存视频文件；按服务器地址隔离。
+  const SNAPSHOT_KEY = 'diplus_local_cache.v1';
+  function cacheScope() { return baseUrl(); }
+  function readCacheStore() {
+    try {
+      const store = JSON.parse(localStorage.getItem(SNAPSHOT_KEY) || '{}');
+      return store && typeof store === 'object' && !Array.isArray(store) ? store : {};
+    } catch (_) { return {}; }
+  }
+  function saveLocalSnapshot(key, data) {
+    try {
+      const store = readCacheStore();
+      const id = cacheScope() + '|' + key;
+      store[id] = { at: Date.now(), data };
+      let entries = Object.entries(store).sort((a, b) => b[1].at - a[1].at).slice(0, 40);
+      let text = JSON.stringify(Object.fromEntries(entries));
+      while (text.length > 1200000 && entries.length > 1) {
+        entries.pop(); text = JSON.stringify(Object.fromEntries(entries));
+      }
+      localStorage.setItem(SNAPSHOT_KEY, text);
+    } catch (_) { /* 存储不可用不影响在线读取 */ }
+  }
+  function getLocalSnapshot(key) { return readCacheStore()[cacheScope() + '|' + key]; }
+  function historyCacheKey(path, params) {
+    const p = { ...(params || {}) };
+    // 无结束日期的 before 随当前时间变化，按“不限结束”归为同一缓存。
+    if ((path === '/api/tripStatistics' || path === '/api/chargingSessions') && p.before && !$('tripEnd').value) delete p.before;
+    return path + JSON.stringify(p);
+  }
+  function showCacheNote(cached, at) {
+    const note = $('localCacheNote');
+    note.hidden = false;
+    note.textContent = cached
+      ? '上次数据 · ' + new Date(at).toLocaleString('zh-CN') + ' · 非实时，连接成功后更新'
+      : '实时读取成功 · ' + new Date().toLocaleString('zh-CN');
+  }
+  function restoreStatusSnapshot() {
+    const snapshot = getLocalSnapshot('status');
+    if (!snapshot || !Array.isArray(snapshot.data?.mvals) || !Array.isArray(snapshot.data?.svals)) return;
+    renderStatusData(snapshot.data.mvals, snapshot.data.svals, snapshot.data.chargeSessions || []);
+    // 历史状态不能冒充正在充电或实时剩余时间。
+    $('overviewChargingPower').hidden = true;
+    $('overviewChargeEta').hidden = true;
+    showCacheNote(true, snapshot.at);
+  }
+
   function buildUrl(path, params) {
     const base = baseUrl();
     if (!base) return '';
@@ -166,7 +212,19 @@
         throw new Error('HTTP ' + res.status + (detail ? ' · ' + detail.slice(0, 180) : ''));
       }
       const text = await res.text();
-      try { return JSON.parse(text); } catch (e) { throw new Error('返回非 JSON'); }
+      let data;
+      try { data = JSON.parse(text); } catch (e) { throw new Error('返回非 JSON'); }
+      if (['/api/tripStatistics', '/api/chargingSessions', '/api/videoDirs', '/api/videoFiles'].includes(path)) {
+        if (Array.isArray(data)) saveLocalSnapshot(historyCacheKey(path, params), data);
+      }
+      return data;
+    } catch (e) {
+      const snapshot = getLocalSnapshot(historyCacheKey(path, params));
+      if (snapshot && path !== '/api/getVal') {
+        showCacheNote(true, snapshot.at);
+        return snapshot.data;
+      }
+      throw e;
     } finally {
       clearTimeout(tid);
     }
@@ -218,12 +276,29 @@
         ? Math.max(0, -Number(voltageRaw) * Number(currentRaw) / 1000) : null;
 
       if (okCount === 0) {
-        setConn(false, '读取失败，请检查 FRP 隧道与访问地址');
+        setConn(false, '未连接 FRP · 保留上次数据');
+        restoreStatusSnapshot();
+        return;
       } else {
         setConn(true, `已连接 · ${okCount}/${METRICS.length + STATE_PARAMS.length + 2} 项可读` +
           (meta && meta.versionName ? ' · 迪加 ' + meta.versionName : ''));
       }
 
+      renderStatusData(mvals, svals, chargeSessions);
+      saveLocalSnapshot('status', { mvals, svals, chargeSessions });
+      showCacheNote(false);
+    } catch (e) {
+      setConn(false, e.message);
+      restoreStatusSnapshot();
+      toast(e.message);
+    } finally {
+      busy = false;
+      $('refreshBtn').classList.remove('spin');
+    }
+  }
+
+  function renderStatusData(mvals, svals, chargeSessions) {
+      const validNumber = (v) => v !== null && v !== undefined && v !== '' && Number.isFinite(Number(v));
       renderHero(mvals);
       renderMetrics(mvals);
       renderStates(svals);
@@ -260,13 +335,6 @@
         const raw = mvals[10 + i];
         $('tire' + i).textContent = name + ' ' + display(raw === null || raw === undefined ? null : Number(raw) * 0.01, 2) + ' bar';
       });
-    } catch (e) {
-      setConn(false, e.message);
-      toast(e.message);
-    } finally {
-      busy = false;
-      $('refreshBtn').classList.remove('spin');
-    }
   }
 
   function renderHero(mvals) {
@@ -1117,6 +1185,7 @@
     }
   });
 
+  restoreStatusSnapshot();
   initProxy().finally(() => {
     updateConnText();
     resetTimer();
